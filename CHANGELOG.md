@@ -19,6 +19,9 @@ All notable changes to this project will be documented in this file.
 - **`ws` 8.21.0 → 8.23.2** (lockfile only; the `^8.20.0` range is unchanged) for
   GHSA-37g9-w4hg-h9qr, memory exhaustion via unbounded automatic pong responses. CI's
   `npm audit --audit-level=high` step was failing on it.
+- **`esbuild` devDependency `^0.27.4` → `^0.28.2`** for GHSA-g7r4-m6w7-qqqr (low; the
+  advisory is in esbuild's development server, which this repo's build never starts). Build
+  tool only; `npm run build` output still bundles the same sources.
 
 ## [0.13.0] - 2026-11-02
 
