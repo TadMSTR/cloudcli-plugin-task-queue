@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
   env that is checked is the env that is spawned. The run-as branch is unchanged. Same list
   as task-dispatcher 1.6.2's launchers.
 
+### Security
+
+- **`ws` 8.21.0 → 8.23.2** (lockfile only; the `^8.20.0` range is unchanged) for
+  GHSA-37g9-w4hg-h9qr, memory exhaustion via unbounded automatic pong responses. CI's
+  `npm audit --audit-level=high` step was failing on it.
+
 ## [0.13.0] - 2026-11-02
 
 Programme `audit-fixer-2026-11` part 2, Phase 5. #1365 (id 1448).
