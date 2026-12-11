@@ -39,8 +39,9 @@ import { isTerminal } from './vocabulary.ts';
 import path from 'node:path';
 
 /**
- * Name prefixes no launched session may carry, whether from the parent env or the agent's
- * `.env`. `SCOPED_MCP_ALERT_*` is the ops-alert sink config of the scoped-mcp PM2 servers,
+ * Name prefixes no direct (non-run-as) Start may carry, whether from the parent env or the
+ * agent's `.env`. The run-as path is not covered: sudo resets the parent env, but the run-as
+ * wrapper may source the agent's own `.env` itself, so a scrub for it belongs in that wrapper. `SCOPED_MCP_ALERT_*` is the ops-alert sink config of the scoped-mcp PM2 servers,
  * which source the `.env` themselves; a session reaches them over HTTP and never needs it.
  * In a session it only lets a test suite post real ntfy/Matrix alerts (vikunja#1685). A
  * prefix, not names: a new sink must not leak by default.

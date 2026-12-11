@@ -6,17 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **A Start no longer hands the session `SCOPED_MCP_ALERT_*`.** `preLaunchEnv()` layers
+- **A direct (non-run-as) Start no longer hands the session `SCOPED_MCP_ALERT_*`.** `preLaunchEnv()` layers
   the agent's whole `.env` into the session, and every agent `.env` holds scoped-mcp's
   ops-alert sink config, so any test suite the session ran that reads it posted real
   ntfy/Matrix alerts (vikunja#1685). `scrubChildEnv()` now drops every key starting with a
   `CHILD_ENV_DROP_PREFIXES` entry from the merged env, before the bearer-token check, so the
-  env that is checked is the env that is spawned. The run-as branch is unchanged. Same list
+  env that is checked is the env that is spawned. The run-as branch is unchanged and not covered: the run-as wrapper may source the agent's
+  `.env` itself, so a scrub for that path belongs in the wrapper. Same list
   as task-dispatcher 1.6.2's launchers.
 
 ### Security
 
-- **`ws` 8.21.0 → 8.23.2** (lockfile only; the `^8.20.0` range is unchanged) for
+- **`ws` 8.21.0 → 8.23.2**, with the range floor raised to `^8.23.2` so no install can
+  resolve a vulnerable version, for
   GHSA-37g9-w4hg-h9qr, memory exhaustion via unbounded automatic pong responses. CI's
   `npm audit --audit-level=high` step was failing on it.
 - **`esbuild` devDependency `^0.27.4` → `^0.28.2`** for GHSA-g7r4-m6w7-qqqr (low; the
