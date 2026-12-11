@@ -9,6 +9,7 @@ import {
   loadAgentEnv,
   anthropicCredsUsable,
   preLaunchEnv,
+  scrubChildEnv,
 } from '../launch-guards.ts';
 
 /**
@@ -192,6 +193,55 @@ test('the parent env is otherwise preserved', () => {
   assert.equal((r as { env: Record<string, string> }).env.PATH, '/usr/bin');
 });
 
+// ── SCOPED_MCP_ALERT_* never reaches a session (vikunja#1685) ─────────────────
+
+const ALERT_NAMES = [
+  'SCOPED_MCP_ALERT_NTFY_URL',
+  'SCOPED_MCP_ALERT_NTFY_TOKEN',
+  'SCOPED_MCP_ALERT_MATRIX_HOMESERVER',
+  'SCOPED_MCP_ALERT_MATRIX_TOKEN',
+  'SCOPED_MCP_ALERT_MATRIX_ROOM',
+];
+
+test('scrubChildEnv drops the prefix only, in place', () => {
+  const env: Record<string, string | undefined> = {
+    SCOPED_MCP_ALERT_NTFY_URL: 'u',
+    SCOPED_MCP_ALERT_: 'bare prefix',
+    SCOPED_MCP_ALERTS_X: 'keep',
+    X_SCOPED_MCP_ALERT_Y: 'keep',
+    scoped_mcp_alert_ntfy_url: 'keep',
+    SCOPED_MCP_BEARER_TOKEN: 'keep',
+  };
+  assert.equal(scrubChildEnv(env), env);
+  assert.deepEqual(env, {
+    SCOPED_MCP_ALERTS_X: 'keep',
+    X_SCOPED_MCP_ALERT_Y: 'keep',
+    scoped_mcp_alert_ntfy_url: 'keep',
+    SCOPED_MCP_BEARER_TOKEN: 'keep',
+  });
+});
+
+test('a direct launch carries no SCOPED_MCP_ALERT_* from the agent env or the parent env', () => {
+  // Every agent .env holds scoped-mcp's alert sinks, and a session's tests posted real
+  // alerts with them. The bearer token from the same file must survive.
+  const root = withAgentEnv(
+    'developer',
+    'SCOPED_MCP_BEARER_TOKEN=from-agent-env\n'
+      + ALERT_NAMES.map((n) => `${n}="http://127.0.0.1:9/${n}"\n`).join(''),
+  );
+  const r = preLaunchEnv('developer', null, {
+    CLAUDE_CODE_OAUTH_TOKEN: 'x',
+    SCOPED_MCP_ALERT_NTFY_URL: 'http://127.0.0.1:9/from-parent',
+    SCOPED_MCP_ALERT_EXTRA_SINK: 'from-parent',
+  }, { envRoot: root, oauthPath: '/nonexistent' });
+
+  assert.equal(r.ok, true);
+  const env = (r as { env: Record<string, string | undefined> }).env;
+  assert.deepEqual(Object.keys(env).filter((k) => k.startsWith('SCOPED_MCP_ALERT_')), []);
+  assert.equal(env.SCOPED_MCP_BEARER_TOKEN, 'from-agent-env');
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, 'x');
+});
+
 // ── the asymmetry that must be preserved ─────────────────────────────────────
 
 test('a RUN-AS agent is not subjected to either check', () => {
@@ -224,6 +274,20 @@ test('a run-as agent gets the parent env untouched, with no agent env layered in
   // rather than the assertion it is meant to be.
   assert.equal(env.SCOPED_MCP_BEARER_TOKEN, undefined, 'the agent env must not be read here');
   assert.deepEqual(env, { PATH: '/usr/bin' });
+});
+
+test('the run-as branch returns the parent env object itself, unscrubbed', () => {
+  // sudo scrubs it and the launcher sources the agent's own file, so the run-as path is
+  // left exactly as it was (vikunja#1685 is about the direct-launch env only).
+  const parent = { PATH: '/usr/bin', SCOPED_MCP_ALERT_NTFY_URL: 'u' };
+  const r = preLaunchEnv('steward', 'agent-steward', parent, {
+    envRoot: tmpdir(),
+    oauthPath: '/nonexistent',
+  });
+
+  assert.equal(r.ok, true);
+  assert.equal((r as { env: unknown }).env, parent);
+  assert.deepEqual(parent, { PATH: '/usr/bin', SCOPED_MCP_ALERT_NTFY_URL: 'u' });
 });
 
 test('a fully-credentialled direct launch is allowed', () => {

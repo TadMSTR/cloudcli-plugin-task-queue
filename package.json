@@ -1,6 +1,6 @@
 {
   "name": "cloudcli-plugin-task-queue",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,11 +13,11 @@
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^20.0.0",
     "@types/ws": "^8.18.1",
-    "esbuild": "^0.27.4",
+    "esbuild": "^0.28.2",
     "typescript": "^5.5.0"
   },
   "dependencies": {
     "js-yaml": "^4.3.2",
-    "ws": "^8.20.0"
+    "ws": "^8.23.2"
   }
 }

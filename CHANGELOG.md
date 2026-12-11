@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.1] - 2026-12-11
+
+### Fixed
+
+- **A direct (non-run-as) Start no longer hands the session `SCOPED_MCP_ALERT_*`.** `preLaunchEnv()` layers
+  the agent's whole `.env` into the session, and every agent `.env` holds scoped-mcp's
+  ops-alert sink config, so any test suite the session ran that reads it posted real
+  ntfy/Matrix alerts (vikunja#1685). `scrubChildEnv()` now drops every key starting with a
+  `CHILD_ENV_DROP_PREFIXES` entry from the merged env, before the bearer-token check, so the
+  env that is checked is the env that is spawned. The run-as branch is unchanged and not covered: the run-as wrapper may source the agent's
+  `.env` itself, so a scrub for that path belongs in the wrapper. Same list
+  as task-dispatcher 1.6.2's launchers.
+
+### Security
+
+- **`ws` 8.21.0 → 8.23.2**, with the range floor raised to `^8.23.2` so no install can
+  resolve a vulnerable version, for
+  GHSA-37g9-w4hg-h9qr, memory exhaustion via unbounded automatic pong responses. CI's
+  `npm audit --audit-level=high` step was failing on it.
+- **`esbuild` devDependency `^0.27.4` → `^0.28.2`** for GHSA-g7r4-m6w7-qqqr (low; the
+  advisory is in esbuild's development server, which this repo's build never starts). Build
+  tool only; `npm run build` output still bundles the same sources.
+
 ## [0.13.0] - 2026-11-02
 
 Programme `audit-fixer-2026-11` part 2, Phase 5. #1365 (id 1448).
