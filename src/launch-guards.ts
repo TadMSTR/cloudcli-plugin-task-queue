@@ -38,6 +38,27 @@ import fs from 'node:fs';
 import { isTerminal } from './vocabulary.ts';
 import path from 'node:path';
 
+/**
+ * Name prefixes no launched session may carry, whether from the parent env or the agent's
+ * `.env`. `SCOPED_MCP_ALERT_*` is the ops-alert sink config of the scoped-mcp PM2 servers,
+ * which source the `.env` themselves; a session reaches them over HTTP and never needs it.
+ * In a session it only lets a test suite post real ntfy/Matrix alerts (vikunja#1685). A
+ * prefix, not names: a new sink must not leak by default.
+ *
+ * TWIN: task-dispatcher's `CHILD_ENV_DROP_PREFIXES` (`src/task_dispatcher/cli.py`). The two
+ * must match; no gate compares them (`launch-policy-corpus` covers launch-policy validation
+ * only).
+ */
+export const CHILD_ENV_DROP_PREFIXES: readonly string[] = ['SCOPED_MCP_ALERT_'];
+
+/** Delete every key starting with a `CHILD_ENV_DROP_PREFIXES` entry, in place; return env. */
+export function scrubChildEnv<T extends Record<string, string | undefined>>(env: T): T {
+  for (const key of Object.keys(env)) {
+    if (CHILD_ENV_DROP_PREFIXES.some((prefix) => key.startsWith(prefix))) delete env[key];
+  }
+  return env;
+}
+
 /** Where each agent's server-side environment file lives. */
 const AGENT_ENV_ROOT = '/opt/appdata/agents';
 
@@ -158,7 +179,8 @@ export function preLaunchEnv(
     return { ok: true, env: parentEnv };
   }
 
-  const env = { ...parentEnv, ...loadAgentEnv(agent, opts.envRoot) };
+  // Scrubbed before any check reads it, so the env that was checked is the env that is used.
+  const env = scrubChildEnv({ ...parentEnv, ...loadAgentEnv(agent, opts.envRoot) });
 
   if (!env.SCOPED_MCP_BEARER_TOKEN) {
     return {
