@@ -304,6 +304,20 @@ fix rather than a side effect: on the reference deployment the plugin's own proc
 carries no `SCOPED_MCP_BEARER_TOKEN`, so directly-launched sessions were genuinely
 starting without one.
 
+**`SCOPED_MCP_ALERT_*` is dropped from that merged environment** (v0.13.1). Every agent
+`.env` carries scoped-mcp's ops-alert sink config, and a session never needs it. Passed
+through, it meant any test suite a
+session ran that reads those variables posted real ntfy/Matrix alerts. `scrubChildEnv()`
+(`src/launch-guards.ts`) deletes every key that starts with an entry of
+`CHILD_ENV_DROP_PREFIXES`, from the plugin's own environment and the agent `.env` alike,
+after the merge and **before** the bearer-token check, so the environment that is checked
+is the environment that is spawned. The entries are prefixes, not exact names, so a new
+`SCOPED_MCP_ALERT_` variable is covered without a change here. The list is a twin of
+task-dispatcher's `CHILD_ENV_DROP_PREFIXES` and the two must match; no test compares them.
+
+The run-as branch is **not** covered: its launcher may source the agent's `.env` itself, as
+the target user, so a scrub for that path belongs in the launcher, not here.
+
 **Neither guard runs for a `run_as_user` agent, and that asymmetry is deliberate.** Such
 an agent's credentials are not in this process's environment by design — they are in a
 file only the target user can read, sourced by the launcher as that user, which performs
