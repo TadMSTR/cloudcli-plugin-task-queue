@@ -11,11 +11,12 @@
  * `fs` import beyond what the writer needs and no HTTP, so it is unit-testable without
  * booting server.ts — the ws-guard.ts reason.
  *
- * THE FIELD SET IS A CROSS-REPO CONTRACT with task_dispatcher.cli.write_run_record().
- * There is no gate pinning the two yet; Phase 5 of agent-workflow-interop-2026-08 is
- * where that lands. Until then, parseRunRecord() below treats every field except
- * `task_id` as optional, so a dispatcher that adds one does not make this side refuse
- * the record outright.
+ * THE FIELD SET IS A CROSS-REPO CONTRACT with task_dispatcher.cli.write_run_record() and,
+ * since task-dispatcher 1.8.0, task_dispatcher.run_wrap, which adds `child_pid`,
+ * `child_pid_start_ticks` and the real outcome. There is no gate pinning the two yet;
+ * Phase 5 of agent-workflow-interop-2026-08 is where that lands. Until then,
+ * parseRunRecord() below treats every field except `task_id` as optional, so a dispatcher
+ * that adds one does not make this side refuse the record outright.
  */
 
 import fs from 'node:fs';
@@ -28,28 +29,50 @@ export interface RunRecord {
   run_id: string;
   task_id: string;
   agent: string;
-  /** 'dispatcher' | 'dispatcher-audit' | 'plugin' — who started it. */
+  /**
+   * 'dispatcher' | 'dispatcher-audit' | 'dispatcher-fixer' | 'dispatcher-fixcheck' |
+   * 'plugin' — who started it.
+   */
   launched_by: string;
   run_as_user: string | null;
   launcher: string | null;
   workflow_mode: string;
   started: string;
+  /** For a dispatcher run since task-dispatcher 1.8.0, the pid of its run wrapper. */
   pid: number | null;
+  /**
+   * The session's own pid, under the dispatcher's run wrapper (task-dispatcher 1.8.0).
+   * Parsed so the record round-trips; nothing here renders it. Null for plugin Starts and
+   * for older records.
+   */
+  child_pid?: number | null;
+  child_pid_start_ticks?: number | null;
   /** ISO timestamp, or null while the run is still open. */
   ended: string | null;
   /**
-   * NULL IS NOT A MISSING VALUE. For a dispatcher-launched run it is the honest answer:
-   * a cron tick spawns a detached child and exits, so the child is reparented and its
-   * status is reaped by init — there is no exit code left to read anywhere. `reaped`
-   * says which kind of unknown it is. A zero here would report success for something
-   * nobody observed succeed.
+   * The observed exit code, or null. NULL IS NOT A MISSING VALUE AND NEVER MEANS ZERO.
    *
-   * This plugin is a long-lived process and CAN observe its own children exit, so runs
-   * it starts do carry a real code.
+   * Both producers observe their sessions exit: this plugin from its long-lived process,
+   * and the dispatcher (since 1.8.0) through task_dispatcher.run_wrap, which waits on the
+   * session it launches. So a real code is the normal case for both. It is null when a
+   * signal killed the session (`reaped` names it), when the watcher itself was gone
+   * (`pid-gone`: the wrapper was killed, or CloudCLI restarted), and for dispatcher records
+   * written before 1.8.0. A zero here would report success for something nobody observed
+   * succeed.
    */
   exit_code: number | null;
-  /** 'pid-gone' | 'max-runtime' | null — set by whoever closed the record. */
+  /**
+   * Who closed the record and how: 'exited' | 'signal:<NAME>' (the session's own end),
+   * 'pid-gone' (no watcher saw it end) or 'max-runtime' (the dispatcher released the slot
+   * while the session kept running). Null while open.
+   */
   reaped: string | null;
+  /**
+   * Set only on a 'max-runtime' record whose session later ended: when it ended, and how
+   * ('exited' | 'signal:<NAME>'). `ended` and `reaped` keep the slot release.
+   */
+  exited?: string | null;
+  outcome?: string | null;
   log_path: string;
 }
 
@@ -59,6 +82,11 @@ function str(v: unknown, fallback = ''): string {
 
 function strOrNull(v: unknown): string | null {
   return typeof v === 'string' && v !== '' ? v : null;
+}
+
+/** A pid: a positive integer, else null. 0 or a non-number is not a pid. */
+function posInt(v: unknown): number | null {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
 }
 
 /**
@@ -90,10 +118,15 @@ export function parseRunRecord(raw: unknown): RunRecord | null {
     started: str(r.started),
     // A pid of 0 or a non-number is not a pid. Left null rather than coerced, so
     // "no pid recorded" and "pid 0" cannot be confused.
-    pid: typeof r.pid === 'number' && Number.isInteger(r.pid) && r.pid > 0 ? r.pid : null,
+    pid: posInt(r.pid),
+    child_pid: posInt(r.child_pid),
+    child_pid_start_ticks: typeof r.child_pid_start_ticks === 'number'
+      && Number.isInteger(r.child_pid_start_ticks) ? r.child_pid_start_ticks : null,
     ended: strOrNull(r.ended),
     exit_code: typeof r.exit_code === 'number' ? r.exit_code : null,
     reaped: strOrNull(r.reaped),
+    exited: strOrNull(r.exited),
+    outcome: strOrNull(r.outcome),
     log_path: str(r.log_path),
   };
 }
@@ -174,17 +207,36 @@ export function recordSpan(record: RunRecord): RunSpan | null {
 /**
  * How a finished run ended, in one phrase, or null while it is still open.
  *
- * The three cases are deliberately distinct in the UI. "exit 0" is a real observation;
- * "ended, exit code unknown" is the honest rendering of a dispatcher-launched run; and
- * "still running (over max runtime)" is a run whose slot was released while its process
- * kept going. Collapsing the middle one into "ok" is the whole failure this build is
- * about.
+ *   'exit 0', 'exit 3'                     an observed exit code
+ *   'killed by SIGKILL'                    a signal killed the session (either producer)
+ *   'ended, exit code unknown'             nobody observed the end: the dispatcher's run
+ *                                          wrapper was killed, CloudCLI restarted before
+ *                                          its child exited, or the record predates
+ *                                          task-dispatcher 1.8.0
+ *   'slot released — still running'        past the dispatcher's max runtime; the slot was
+ *                                          freed and the session left alone
+ *   'exit 9 (after slot release)'          the same run, once its session did end
+ *
+ * "ended, exit code unknown" is no longer the normal case for a dispatcher run: since
+ * 1.8.0 its wrapper records a real code. It is still never collapsed into success.
  */
 export function outcomeLabel(record: RunRecord): string | null {
   if (record.ended === null) return null;
-  if (record.reaped === 'max-runtime') return 'slot released — still running';
-  if (record.exit_code === null) return 'ended, exit code unknown';
-  return record.exit_code === 0 ? 'exit 0' : `exit ${record.exit_code}`;
+  if (record.reaped === 'max-runtime') {
+    if (!record.exited) return 'slot released — still running';
+    const later = endLabel(record.exit_code, record.outcome ?? null);
+    return `${later} (after slot release)`;
+  }
+  return endLabel(record.exit_code, record.reaped);
+}
+
+const SIGNAL_REAPED = /^signal:([A-Z0-9+]{1,16})$/;
+
+function endLabel(exitCode: number | null, how: string | null): string {
+  if (exitCode !== null) return `exit ${exitCode}`;
+  const sig = how === null ? null : SIGNAL_REAPED.exec(how);
+  if (sig) return `killed by ${sig[1]}`;
+  return 'ended, exit code unknown';
 }
 
 // ── Assembling a list row ─────────────────────────────────────────────

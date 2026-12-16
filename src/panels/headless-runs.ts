@@ -27,11 +27,12 @@ interface HeadlessRunsOptions {
  *
  *   ''                          no run record — this run predates them; nothing is known
  *   'running'                   a record with no `ended`
- *   run.outcome                 'exit 0' | 'exit 137' | 'ended, exit code unknown' | …
+ *   run.outcome                 'exit 0' | 'exit 137' | 'killed by SIGKILL' |
+ *                               'ended, exit code unknown' | … (outcomeLabel, run-record.ts)
  *
- * The middle phrase of the third is the one that must survive review. Rendering an
- * unrecoverable exit code as "ok" is exactly the counter-reporting-success failure the
- * run record was added to expose.
+ * 'ended, exit code unknown' is the one that must survive review. Rendering an unobserved
+ * exit as "ok" is exactly the counter-reporting-success failure the run record was added
+ * to expose.
  */
 function outcomeText(run: Pick<HeadlessRun, 'has_record' | 'outcome'>): string {
   if (!run.has_record) return 'no run record';
@@ -43,6 +44,8 @@ function outcomeColor(run: HeadlessRun, c: ThemeColors): string {
   if (run.outcome === null) return c.accent;             // still running
   if (run.exit_code === 0) return c.muted;               // ordinary success, not shouted
   if (run.exit_code !== null) return c.warn;             // a real non-zero code
+  // outcomeLabel() is the only producer of this phrase, for either launcher.
+  if (run.outcome?.startsWith('killed by ')) return c.warn;
   return c.muted;                                        // honestly unknown
 }
 
@@ -82,8 +85,9 @@ export function renderHeadlessRuns(parent: HTMLElement, opts: HeadlessRunsOption
     'Agent sessions launched without an operator watching. Each one wrote its final '
     + 'output to a log; this is that output. Status comes from the task queue, not from '
     + 'the log — a finished run whose task is still open is worth noticing. Outcome comes '
-    + 'from the run record, and "exit code unknown" is a real answer: a dispatcher tick '
-    + 'does not outlive the session it starts, so there is no code left to read.';
+    + 'from the run record: the exit code or signal its launcher observed. "exit code '
+    + 'unknown" means nothing observed the end (the run wrapper was killed, CloudCLI '
+    + 'restarted, or the run predates task-dispatcher 1.8.0).';
   section.appendChild(blurb);
 
   if (opts.selectedRunId && opts.selectedRun) {

@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.0] - 2026-12-16
+
+Programme `fixcheck-lane-2026-12` part 3, #559 (id 642), #1716 (id 1799). Pairs with
+task-dispatcher 1.8.0.
+
+### Changed
+
+- **"Exit code unknown is the design" is gone.** task-dispatcher 1.8.0 runs every session
+  under a run wrapper that records the real exit code or signal, so the comments in
+  `run-record.ts` and `server.ts` and the README's outcome section now describe both
+  launchers as observing their sessions. `ended, exit code unknown` stays as the label for
+  a null code, now explained as a killed wrapper, a CloudCLI restart, or a record from
+  before task-dispatcher 1.8.0.
+- **`signal:<NAME>` renders as `killed by <NAME>`** for both producers, coloured like a
+  non-zero exit. It used to render as `ended, exit code unknown`, for this plugin's own
+  signal-killed Starts too. A reason that isn't `signal:` plus an upper-case name is not
+  echoed.
+- **A `max-runtime` record whose session later ended** (the wrapper adds `exited` and
+  `outcome`) renders as `exit N (after slot release)` or `killed by <NAME> (after slot
+  release)`, rather than `slot released — still running` forever.
+- `parseRunRecord` reads the wrapper's `child_pid` and `child_pid_start_ticks` (a bad
+  `child_pid` is null) and `exited` / `outcome`.
+- **AGENTS.md no longer calls an unknown dispatcher exit code "the design"** (audit F-04).
+  Its run-record bullet now matches the README: both launchers observe exits, and a null
+  code means nobody saw the end.
+
+### Fixed
+
+- **`fixcheck` joins `VALID_TASK_TYPES`.** task-queue-mcp v0.18.0 added the type
+  (fixcheck-lane-2026-12 p2), and `npm run gate:vocabulary` had been failing on main since.
+
 ## [0.13.1] - 2026-12-11
 
 ### Fixed

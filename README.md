@@ -121,15 +121,19 @@ The list is the **union** of the two artefacts, keyed on the shared `<agent>-<ta
 |---|---|
 | `no run record` | Predates run records; nothing is known about how it ended |
 | `running` | A record with no `ended` |
-| `exit 0`, `exit 137` | A real observed exit code — only this plugin's own launches get one |
-| `ended, exit code unknown` | The run ended and the code is unrecoverable |
+| `exit 0`, `exit 3` | A real observed exit code |
+| `killed by SIGKILL` | A signal killed the session |
+| `ended, exit code unknown` | Nobody observed the end: the dispatcher's run wrapper was killed, CloudCLI restarted before its own child exited, or the record predates task-dispatcher 1.8.0 |
 | `slot released — still running` | Past the dispatcher's max runtime; its concurrency slot was freed and the process was left alone |
+| `exit 9 (after slot release)` | The same run, once its session did end |
 
-`ended, exit code unknown` is not a gap. A dispatcher tick spawns a detached child and
-exits, so the child is reparented and its status is reaped by init — there is no `waitpid()`
-and no surviving `/proc` entry. This plugin is a long-lived process and *can* observe its own
-children exit, so runs it starts carry a real code. Rendering the unknown case as success
-would be a counter reporting success for something nobody observed succeed.
+Both launchers record a real outcome. This plugin observes its own children exit, and since
+task-dispatcher 1.8.0 every dispatcher launch runs under `task_dispatcher.run_wrap`, which
+waits on the session and writes `exit_code` and `reaped` (`exited` or `signal:<NAME>`) into
+the record. The wrapper also adds `child_pid` and `child_pid_start_ticks`, which this plugin
+parses and does not render. `ended, exit code unknown` is now the exception, and it is still
+never rendered as success: that would be a counter reporting success for something nobody
+observed succeed.
 
 **Duration can be unknown**, rendered as an em dash. With a record it is `ended - started`,
 and it is unknown while the run is still open — deliberately not "now minus started", which

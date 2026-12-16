@@ -148,6 +148,56 @@ test('an open run has no outcome at all', () => {
   assert.equal(outcomeLabel(record()), null);
 });
 
+// ── task-dispatcher 1.8.0: the run wrapper records a real outcome ─────
+
+test('a signal-killed run says which signal, from either launcher', () => {
+  for (const launched_by of ['dispatcher-audit', 'plugin']) {
+    const label = outcomeLabel(record({
+      launched_by, ended: '2026-12-16T10:01:00.000Z', reaped: 'signal:SIGKILL',
+    }));
+    assert.equal(label, 'killed by SIGKILL');
+  }
+});
+
+test('a malformed signal reason is not echoed', () => {
+  const label = outcomeLabel(record({ ended: '2026-12-16T10:01:00.000Z', reaped: 'signal:<b>x' }));
+  assert.equal(label, 'ended, exit code unknown');
+});
+
+test('a wrapped dispatcher record parses, with child_pid and a real code', () => {
+  const r = parseRunRecord({
+    run_id: 'r', task_id: TASK, agent: 'security', launched_by: 'dispatcher-audit',
+    pid: 100, pid_start_ticks: 5, child_pid: 101, child_pid_start_ticks: 6,
+    started: '2026-12-16T10:00:00.000Z', ended: '2026-12-16T10:05:00.000Z',
+    exit_code: 3, reaped: 'exited', run_ended_emitted: true, log_path: '/l.log',
+  });
+  assert.ok(r);
+  assert.equal(r.child_pid, 101);
+  assert.equal(r.child_pid_start_ticks, 6);
+  assert.equal(r.exit_code, 3);
+  assert.equal(outcomeLabel(r), 'exit 3');
+});
+
+test('a bad child_pid is recorded as none', () => {
+  for (const child_pid of [0, -1, 1.5, '101', null]) {
+    assert.equal(parseRunRecord({ task_id: TASK, child_pid })?.child_pid, null);
+  }
+});
+
+test('max-runtime then a real exit reports the exit and the slot release', () => {
+  const base = { ended: '2026-12-16T16:00:00.000Z', reaped: 'max-runtime' };
+  assert.equal(
+    outcomeLabel(record({ ...base, exit_code: 9, exited: '2026-12-16T17:00:00.000Z', outcome: 'exited' })),
+    'exit 9 (after slot release)',
+  );
+  assert.equal(
+    outcomeLabel(record({ ...base, exited: '2026-12-16T17:00:00.000Z', outcome: 'signal:SIGTERM' })),
+    'killed by SIGTERM (after slot release)',
+  );
+  // No `exited` yet: the session is still running, whatever exit_code says.
+  assert.equal(outcomeLabel(record(base)), 'slot released — still running');
+});
+
 // ── Assembling a list row ─────────────────────────────────────────────
 
 import { toHeadlessRunView, compareRuns, type RunSources } from '../run-record.ts';
