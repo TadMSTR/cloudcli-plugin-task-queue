@@ -24,6 +24,9 @@ task-dispatcher 1.8.0.
   release)`, rather than `slot released — still running` forever.
 - `parseRunRecord` reads the wrapper's `child_pid` and `child_pid_start_ticks` (a bad
   `child_pid` is null) and `exited` / `outcome`.
+- **AGENTS.md no longer calls an unknown dispatcher exit code "the design"** (audit F-04).
+  Its run-record bullet now matches the README: both launchers observe exits, and a null
+  code means nobody saw the end.
 
 ### Fixed
 
