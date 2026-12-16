@@ -62,6 +62,7 @@ export const VALID_TASK_TYPES = [
   'ticket_audit',
   'ticket_audit_complete',
   'pre_audit',
+  'fixcheck',
 ] as const;
 
 export const VALID_WORKFLOW_MODES = ['semi-auto', 'auto', 'manual-then-auto'] as const;

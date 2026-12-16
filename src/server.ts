@@ -517,16 +517,17 @@ function launchSession(
       log_path: logPath,
     });
 
-    // THIS PLUGIN CAN DO WHAT THE DISPATCHER CANNOT. It is a long-lived process, so the
-    // handle outlives the child and 'exit' still fires after unref() — unref only drops
-    // the event-loop reference, and the HTTP server keeps the loop alive regardless. So
-    // runs started here carry a REAL exit code, where a dispatcher-launched run can only
-    // ever be reaped as `pid-gone`.
+    // The real outcome, from 'exit'. This plugin is a long-lived process, so the handle
+    // outlives the child and 'exit' still fires after unref() — unref only drops the
+    // event-loop reference, and the HTTP server keeps the loop alive regardless. The
+    // dispatcher gets the same from its run wrapper since task-dispatcher 1.8.0; both write
+    // `exit_code` and `reaped: exited | signal:<NAME>`.
     //
     // If CloudCLI restarts before the child ends, this never fires and the record stays
-    // open. That is not a leak: the dispatcher's reaper closes it on the next tick, with
-    // the honest `pid-gone` and a null code. The two mechanisms are complementary and
-    // neither invents an outcome.
+    // open. That is not a leak: the dispatcher's reaper closes it on the next tick after
+    // the pid is gone, with `pid-gone` and a null code. Neither mechanism invents an
+    // outcome. Plugin Starts are not wrapped (fixcheck-lane-2026-12 p3 left them out), so
+    // that restart case is the one place a plugin run ends unknown.
     child.on('exit', (code, signal) => {
       closeRunRecord(targetAgent, taskId, code, signal);
     });
