@@ -9,6 +9,7 @@ import {
   isTerminal,
   isWorkflowMode,
 } from '../vocabulary.ts';
+import { agentOptions } from '../agent-options.ts';
 
 /**
  * The list's filter state. `mode` filters on `workflow_mode` — added with #543, because the
@@ -57,6 +58,10 @@ interface TaskListOptions extends TaskRowHandlers {
   onPage: (page: number) => void;
   filters: TaskFilters;
   onFilterChange: (filters: TaskFilters) => void;
+  /** Agent names from the launch policy (GET /agents); [] when it couldn't be read. */
+  roster: string[];
+  /** Every agent an earlier load showed, from the view state. */
+  seenAgents: string[];
 }
 
 const PRIORITY_ORDER: Record<string, number> = {
@@ -95,9 +100,15 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
   const { colors: c, filters, onFilterChange } = opts;
   const loaded = [...(opts.open ?? []), ...opts.page];
 
-  // Collect unique values for filters. Agents come from what is loaded, plus the one being
-  // filtered on, so a filter whose rows are on another page stays selectable.
-  const agents = [...new Set([...loaded.map(t => t.target_agent), ...(filters.agent ? [filters.agent] : [])])].sort();
+  // Collect unique values for filters. Agents don't come from the loaded rows alone: the
+  // agent filter is applied by the API, so with one set the rows are that agent's only, and
+  // the dropdown would shrink to it (#1889 (id 1972)). See agent-options.ts.
+  const agents = agentOptions({
+    roster: opts.roster,
+    seen: opts.seenAgents,
+    loaded: loaded.map(t => t.target_agent),
+    selected: filters.agent,
+  });
   // Union the observed statuses with the known vocabulary, so `parked` is selectable even
   // when nothing is parked yet — otherwise a brand-new status is undiscoverable until the
   // operator has already used it somewhere else.
