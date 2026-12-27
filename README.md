@@ -246,9 +246,11 @@ proxy sends `127.0.0.1:<port>`. The rule is `loopbackHost` in `src/ws-guard.ts`.
 
 WebSocket upgrade is handled on the same port. Clients receive `{type: "connected", version}` on connect and `{type: "tasks", changed}` when task files change.
 
-**A request from a browser on another site is refused with a `403`**, also before any route:
-a `POST` must carry `Content-Type: application/json`, and an `Origin`, when there is one, must
-be on the allowlist. A page on another origin can send a text/plain or form `POST` to
+**Two kinds of request are refused with a `403`**, also before any route: a `POST` that isn't
+`Content-Type: application/json`, and any request whose `Origin` header is present and not on
+the allowlist (an exact match). That is the whole check. A cross-site `GET` that carries no
+`Origin` (a navigation, an `<img>`) is not refused; that is safe only because no `GET` route
+changes anything, so a new route that changes state must be a `POST`. A page on another origin can send a text/plain or form `POST` to
 `127.0.0.1:<port>` without a CORS preflight; it can't read the answer, but a Start would
 already have happened. `application/json` needs a preflight this server never answers.
 CloudCLI's proxy forwards the browser's `application/json` (or defaults to it) and no
@@ -280,8 +282,12 @@ rather than log. Check your own host's settings before relying on either.
 
 **Which tasks can be started is the backend's rule, not the button's.** `POST
 /tasks/:id/start` launches only an `approved` task in the live queue, as the dispatcher does,
-and refuses (`409`) while a session for the same task is still running: an open run record
-whose pid is alive, from a plugin or a dispatcher launch. The confirm dialog guards your own
+and refuses (`409`) while a session for the same task is still running: an open run record,
+from a plugin or a dispatcher launch, whose `pid` or `child_pid` is alive. A recorded start
+time that no longer matches means the pid was reused, so it doesn't count; this is how the
+dispatcher's own `run_alive` judges the same records. It also refuses when something sits at
+the task's run-record name that can't be read, and names the file: check it, and remove it if
+no session for the task is running. The confirm dialog guards your own
 click and nothing else. The port has no auth of its own: every local process that can reach
 it is trusted as the operator, which is the same reach that process already has through the
 agents' `.env` files and the queue. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails

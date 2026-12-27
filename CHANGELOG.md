@@ -6,7 +6,9 @@ All notable changes to this project will be documented in this file.
 
 Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,
 and one permission change: a Start now runs its session with permission checks bypassed, as
-the dispatcher does (see Security). Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older servers.
+the dispatcher does (see Security). Two API changes come with it: `POST /tasks/:id/start`
+answers `409` for a task that isn't `approved` or whose session is still running, and every
+route answers `403` to a non-JSON `POST` or a foreign `Origin`. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older servers.
 
 ### Fixed
 
@@ -62,13 +64,14 @@ the dispatcher does (see Security). Pairs with task-queue-mcp 0.22.0 (`offset`),
 - **`POST /tasks/:id/start` launches only an `approved` task, and only one session at a
   time.** It used to launch any non-terminal task, and a second Start on the same task (the
   button stays after a launch, because the task stays `approved`) ran a second session. It
-  now answers `409` for any other status, and while an open run record for the task has a
-  live pid. The tab re-reads the task after a Start. The confirm dialog guards the
+  now answers `409` for any other status, while an open run record for the task has a live
+  `pid` or `child_pid` (each checked against its recorded start time, as task-dispatcher's
+  `run_alive` does), and when a file at the task's run-record name can't be read. The tab re-reads the task after a Start. The confirm dialog guards the
   operator's own click; the port trusts every local process as the operator (audit F-01,
   F-02).
-- **A cross-site browser request is refused (`403`):** a `POST` must be
-  `application/json`, and an `Origin`, when present, must be on the allowlist
-  (`crossSiteRefusal`). The Host check alone did not stop a page on another origin POSTing
+- **A cross-site browser request is refused (`403`):** a `POST` that isn't
+  `application/json`, or any request with an `Origin` not on the allowlist
+  (`crossSiteRefusal`). A `GET` with no `Origin` passes; no `GET` route changes state. The Host check alone did not stop a page on another origin POSTing
   a simple request to `127.0.0.1:<port>` (CodeRabbit CR-04).
 - Copy start prompt copies nothing for an id that isn't the route id shape; `startPrompt`
   checks it (audit F-03).
