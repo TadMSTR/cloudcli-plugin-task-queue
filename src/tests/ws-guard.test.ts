@@ -178,10 +178,12 @@ test('server.ts refuses cross-site requests after the Host check and before any 
   const call = src.indexOf('crossSiteRefusal(', handler);
   const firstRoute = src.indexOf("if (pathname === '/health'", handler);
   assert.ok(hostCheck > handler && call > hostCheck && call < firstRoute, 'cross-site check sits between the Host check and the routes');
-  const args = src.slice(call, src.indexOf(');', call));
-  for (const a of ['req.method', "req.headers['content-type']", 'req.headers.origin', 'allowedOrigins()']) {
-    assert.ok(args.includes(a), `crossSiteRefusal gets ${a}`);
-  }
+  // The whole call, so the arguments are pinned in order, not only present (audit R3-01's class).
+  assert.equal(
+    src.slice(call, src.indexOf(');', call) + 2).replace(/\s+/g, ''),
+    "crossSiteRefusal(req.method,req.headers['content-type'],req.headers.origin,allowedOrigins(),);",
+    'crossSiteRefusal gets method, content-type, Origin and the allowlist, in that order',
+  );
 });
 
 // Audit R2-03: pin the USE of each guard's result, not only the call. At 0a04498 these tests
