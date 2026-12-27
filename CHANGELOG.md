@@ -26,6 +26,13 @@ read-only route.
   like the agent filter and capped at 64. No version bump: a 0.15.0 view still parses, with
   the list empty.
 
+### Tests
+
+- A source pin that `GET /agents` answers with `rosterNames(LAUNCH_POLICY.policy)` and
+  nothing else, after the Host and cross-site checks (audit F-01).
+- Rows for the `seenAgents` pre-slice (a valid name past 256 stored entries is never read) and
+  for names with a trailing or leading newline (audit F-02).
+
 ## [0.15.0] - 2026-12-27
 
 Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,

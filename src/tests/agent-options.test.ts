@@ -34,7 +34,9 @@ test('the selected agent is offered even when no source lists it', () => {
 });
 
 test('a name failing the agent-name shape is dropped, from any source', () => {
-  const bad = ['', 'Writer', '1dev', 'a b', '<img src=x>', 'x'.repeat(33), '../etc'];
+  const bad = ['', 'Writer', '1dev', 'a b', '<img src=x>', 'x'.repeat(33), '../etc',
+    // Audit F-02: JS `$` without the m flag doesn't match before a trailing newline; pin it.
+    'writer\n', '\nwriter', 'writer\r'];
   for (const name of bad) {
     for (const source of ['roster', 'seen', 'loaded', 'selected'] as const) {
       // `writer` stays in every other source, and beside the bad name in this one.

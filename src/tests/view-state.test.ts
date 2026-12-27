@@ -109,6 +109,14 @@ test('seenAgents is capped', () => {
   assert.deepEqual(v.seenAgents, many.slice(0, MAX_SEEN_AGENTS));
 });
 
+// Audit F-02: the pre-slice bounds how many stored entries are inspected, not only how many
+// are kept. A valid name past MAX_SEEN_AGENTS * 4 invalid ones is never reached.
+test('seenAgents inspects at most MAX_SEEN_AGENTS * 4 stored entries', () => {
+  const junk = Array.from({ length: MAX_SEEN_AGENTS * 4 }, () => 'Bad Name');
+  assert.deepEqual(parseViewState(stored({ seenAgents: [...junk, 'writer'] })).seenAgents, []);
+  assert.deepEqual(parseViewState(stored({ seenAgents: [...junk.slice(1), 'writer'] })).seenAgents, ['writer']);
+});
+
 test('a 0.15.0 view (no seenAgents) parses its other fields, with seenAgents empty', () => {
   const { seenAgents: _s, ...old } = JSON.parse(serialiseViewState(FULL));
   assert.deepEqual(parseViewState(JSON.stringify(old)), { ...FULL, seenAgents: [] });

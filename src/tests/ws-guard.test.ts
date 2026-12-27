@@ -251,3 +251,22 @@ test('the start route decides with startRefusal on the full id and answers 409 b
   const between = src.slice(route, launch);
   assert.ok(!between.includes('liveRunRefusal(') && !between.includes('launchRefusal('));
 });
+
+// Audit F-01 (task-queue-plugin-agent-filter-2026-12), IV-123: rosterNames is tested in
+// agent-options.test.ts; this pins that GET /agents answers with it and nothing else, and
+// that the route sits behind the Host and cross-site checks.
+test('GET /agents answers with rosterNames(LAUNCH_POLICY.policy) only, after both guards', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const handler = src.indexOf('const server = http.createServer(');
+  const hostCheck = src.indexOf('if (!loopbackHost(req.headers.host, ownPort()))', handler);
+  const crossSite = src.indexOf('if (crossSite) {', handler);
+  const opener = "if (pathname === '/agents' && req.method === 'GET') ";
+  const route = src.indexOf(opener, handler);
+  assert.ok(hostCheck > handler && crossSite > hostCheck && route > crossSite, 'the route sits after both guards');
+  assert.equal(src.indexOf(opener, route + 1), -1, 'one /agents route');
+  assert.equal(
+    blockAt(src, route + opener.length).replace(/\s+/g, ''),
+    '{res.end(JSON.stringify({agents:rosterNames(LAUNCH_POLICY.policy)}));return;}',
+    'the body is the roster names and nothing else',
+  );
+});
