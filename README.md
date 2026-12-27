@@ -38,9 +38,10 @@ If the API truncated a read (it returns at most 1000 records per call), the head
 
 ## Features
 
-- Task list with filters by agent, status, and task type, grouped by target agent
+- Task list in two sections: **Open** (every non-terminal task, grouped by target agent) and **Recent** (finished tasks, newest first, in pages of 50 with Newer / Older). An agent, status or task-type filter makes it one flat list under that filter, paged the same way; the mode filter narrows the rows already shown. See [Paging](#paging)
+- The tab **remembers its view** across switches to a chat: the open task or run, the filters, the page, the scroll position and the dead-letters section. See [Remembered view](#remembered-view)
 - Detail view: full task data, history timeline, amendments, and context-ref file previews (confined to the queue and comms directories)
-- Session launch — **review mode** (plan permission; the agent presents a summary and waits) or **auto mode** (the agent claims the task and executes)
+- **Start (headless)** launches the task's agent in the background with the dispatcher's argv, after a confirm naming the agent. **Copy start prompt** copies the same prompt to paste into a chat you are watching. See [Session launch behaviour](#session-launch-behaviour)
 - Lifecycle actions, all proxied through the control API as actor `operator`. Each is recorded in the task's history with `channel: cloudcli`:
   - **Approve** a submitted or pending task
   - **Cancel** a non-terminal task — a graceful terminal record, never deleted, instead of mislabelling it `failed`
@@ -220,9 +221,9 @@ The backend exposes a small HTTP API consumed by the UI via `api.rpc()`.
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Liveness check; returns `{status, uptime, version}` |
-| `GET` | `/tasks` | List tasks; query params `agent`, `status`, `type`. Returns `{tasks, count, truncated}` |
+| `GET` | `/tasks` | List tasks; query params `agent`, `status` (one or comma-separated), `type`, `limit` (1-1000) and `offset` (0 or more; a bad value is a 400). Returns `{tasks, count, truncated}`, plus `offsetUnsupported: true` when the queue's API predates `offset` and the rows are page 1 |
 | `GET` | `/tasks/:id` | Task detail plus context-ref previews |
-| `POST` | `/tasks/:id/start` | Launch a session; body `{mode: "review"\|"auto"}`. Spawns locally, writes a run record, and records the launch in the task's history |
+| `POST` | `/tasks/:id/start` | Launch a headless session; body `{mode?: "auto"}` (`review` is refused since v0.15.0). Spawns locally, writes a run record, and records the launch in the task's history |
 | `POST` | `/tasks/:id/approve` | Approve — proxied |
 | `POST` | `/tasks/:id/cancel` | Cancel (terminal); body `{note?}` — proxied |
 | `POST` | `/tasks/:id/status` | Operator status change; body `{status, note?, allow_override?}` — proxied |
@@ -236,23 +237,114 @@ The backend exposes a small HTTP API consumed by the UI via `api.rpc()`.
 
 Task, dead-letter and headless-run status reads are served from task-queue-mcp's read API. Every request to task-queue-mcp carries the plugin's `X-Task-Queue-Token`. A read the API refuses or cannot serve returns `502` with the API's error message.
 
+**Every request and upgrade must carry a loopback `Host` at this server's own port**
+(`127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`); anything else gets a `421` (or a
+`403` on upgrade) before any route runs. The routes have no auth of their own, and binding
+`127.0.0.1` does not stop a page in the operator's browser that rebinds its own hostname to
+`127.0.0.1` (DNS rebinding). That page's requests carry its hostname in `Host`. CloudCLI's
+proxy sends `127.0.0.1:<port>`. The rule is `loopbackHost` in `src/ws-guard.ts`.
+
 WebSocket upgrade is handled on the same port. Clients receive `{type: "connected", version}` on connect and `{type: "tasks", changed}` when task files change.
 
-The upgrade handler gates on the **peer address** first: the server binds `127.0.0.1` on an ephemeral port, so a non-loopback peer is refused outright. An `Origin` is then checked against the allowlist **only if one is present**. A loopback peer that sends no `Origin` is accepted, because that is what CloudCLI's own plugin WS proxy looks like — the `ws` client library sends no `Origin` unless one is passed, and that leg is already authenticated by CloudCLI before the proxy is invoked. A present-but-wrong `Origin` is still refused.
+**Two kinds of request are refused with a `403`**, also before any route: a `POST` that isn't
+`Content-Type: application/json`, and any request whose `Origin` header is present and not on
+the allowlist (an exact match). That is the whole check. A cross-site `GET` that carries no
+`Origin` (a navigation, an `<img>`) is not refused; that is safe only because no `GET` route
+changes anything, so a new route that changes state must be a `POST`. A page on another origin can send a text/plain or form `POST` to
+`127.0.0.1:<port>` without a CORS preflight; it can't read the answer, but a Start would
+already have happened. `application/json` needs a preflight this server never answers.
+CloudCLI's proxy forwards the browser's `application/json` (or defaults to it) and no
+`Origin`, so the tab is unaffected. The rule is `crossSiteRefusal` in `src/ws-guard.ts`.
+
+After the `Host` check, the upgrade handler gates on the **peer address**: the server binds `127.0.0.1` on an ephemeral port, so a non-loopback peer is refused outright. An `Origin` is then checked against the allowlist **only if one is present**. A loopback peer that sends no `Origin` is accepted, because that is what CloudCLI's own plugin WS proxy looks like — the `ws` client library sends no `Origin` unless one is passed, and that leg is already authenticated by CloudCLI before the proxy is invoked. A present-but-wrong `Origin` is still refused.
 
 > Do not "harden" this by rejecting a missing `Origin`. v0.4.0 did exactly that and 403'd every connect for three weeks, because the only client that reaches this port is the trusted proxy. The loopback bind is the boundary. The rule is a pure function in `src/ws-guard.ts` with tests for all three cases.
 
 ## Session launch behaviour
 
-| Mode | Permission mode | Agent prompt |
-|------|----------------|--------------|
-| `review` | `plan` | Read the task, present a summary, wait for approval |
-| `auto` | `default` | Read the task, claim it (`in-progress`), execute |
+There is one Start, **Start (headless)**. It asks you to confirm, naming the agent, and then
+launches the task's agent in the background:
 
-`mode` is validated against that set at the parse site. An **omitted** mode defaults to
-`review` — the safe leg. A **present but unrecognised** mode is a 400, not a silent
-default: defaulting would downgrade an operator who asked for `auto`, turning a typo into
-a session that quietly does nothing.
+| Agent | argv |
+|-------|------|
+| direct-run | `claude -p --dangerously-skip-permissions <prompt>`, task-dispatcher's argv exactly |
+| run-as | `sudo -n -u <user> <launcher> --workflow-mode <mode> -- <prompt>`; the launcher sets bypass itself |
+
+The prompt is: *You have a pending task (id=…). Read it from task-queue-mcp via get_task.
+Claim it (update status to in-progress), then execute the task.* Only the id goes in, never
+the task's free text.
+
+**Permission checks are bypassed, as in every dispatcher launch.** A Start gives the session
+no more reach than a dispatcher launch of the same task. What still binds it is what binds
+that one: the `permissions.deny` rules in the host's managed settings, which apply in bypass
+mode, and any PreToolUse hooks configured there, which block only if they are set to enforce
+rather than log. Check your own host's settings before relying on either.
+
+**Which tasks can be started is the backend's rule, not the button's.** `POST
+/tasks/:id/start` launches only an `approved` task in the live queue, as the dispatcher does,
+and refuses (`409`) while a session for the same task is still running: an open run record,
+from a plugin or a dispatcher launch, whose `pid` or `child_pid` is alive. A recorded start
+time that no longer matches means the pid was reused, so it doesn't count; this is how the
+dispatcher's own `run_alive` judges the same records. It also refuses when something sits at
+the task's run-record name that can't be read, and names the file: check it, and remove it if
+no session for the task is running. The confirm dialog guards your own
+click and nothing else. The port has no auth of its own: every local process that can reach
+it is trusted as the operator, which is the same reach that process already has through the
+agents' `.env` files and the queue. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails
+if this plugin's differs.
+
+The session's environment matches a dispatcher launch: the agent's `.env` layered over the
+CloudCLI env (`SCOPED_MCP_ALERT_*` dropped), plus `FORGE_RUN_ID`, `FORGE_TASK_ID` and
+`FORGE_WORKFLOW_MODE`. The workflow mode is the task's own, with `manual-then-auto` handed on
+as `auto`, the dispatcher's `child_workflow_mode()`. Pressing Start does not turn a
+`semi-auto` task's children into `auto` ones. `FORGE_LAUNCH_KIND` is never passed: it means
+"the dispatcher started me", and a plugin Start is your choice.
+
+**Why review mode was removed (v0.15.0).** Neither mode could run a task. Auto used
+`--permission-mode default`, under which every tool call waits for an approval a headless
+`-p` session can never get (#588). Review used `--permission-mode plan`, which refuses MCP
+calls, so the session's first `get_task` was refused and it exited having read nothing
+(#1018). For a run-as agent, review was only ever a line in the prompt. A plugin cannot open
+a CloudCLI chat, so there is no interactive Start to give instead.
+
+**Copy start prompt** is the interactive path. It copies the same prompt to the clipboard, to
+paste into a chat with the agent where you can watch it and answer it. If the browser
+refuses the clipboard (an insecure context, a permission), the text appears selected in a
+box instead, ready for Ctrl+C.
+
+`mode` is validated at the parse site. An **omitted** mode is `auto`, the only one. A
+**present but unrecognised** mode, `review` included, is a 400: an old client asking for
+review must not get a session that runs the task.
+
+### Paging
+
+The list reads two queries rather than one page of up to 1,000 records:
+
+- **Open:** `status=<every non-terminal status>`, one read. If the open set ever reaches the
+  API's page ceiling, the header says `open list truncated`.
+- **Recent:** `status=completed,failed,cancelled`, `limit=50`, `offset=<page × 50>`, newest
+  first, with **Newer** / **Older** and "page N of M".
+
+An agent, status or type filter replaces both with one paged query under that filter. The
+mode filter has no API equivalent, so it narrows the rows already read, page by page.
+
+`offset` needs task-queue-mcp 0.22.0. An older server refuses it as an unknown parameter;
+the plugin then reads again without it and shows page 1 with the notice *Page 1 only: this
+task-queue-mcp predates paging*. Headless runs still read one unfiltered page to match logs
+to tasks, and dead letters are read as before.
+
+### Remembered view
+
+CloudCLI unmounts a plugin tab whenever you switch to a chat, which used to reset this one.
+The tab now keeps its view in `sessionStorage` under `cloudcli-plugin-task-queue:view:v1`:
+the selected task and run, the filters, the page, the scroll position of the list and of the
+detail view, and whether the dead-letters section is open. It lasts as long as the browser
+tab.
+
+Only ids and settings are stored. A restored task or run is read again through the API, and
+one that no longer exists returns to the list without an error. Each stored field is
+validated on the way back in and dropped to its default if it fails, because any script on
+the page can write that key. If storage is unavailable, the tab behaves as it did before.
 
 ### The launch policy file
 
@@ -344,22 +436,19 @@ an empty policy makes `run_as_user` absent for *every* agent.
 A task whose `target_agent` is absent from the file returns a clean `Unknown agent` error
 rather than launching.
 
-> **Mode vocabulary.** Start sends `review | auto`; a launcher taking `--workflow-mode`
-> receives `semi-auto | auto | manual-then-auto`, mapped explicitly. `auto` passes through.
-> `review` becomes `semi-auto`, **except** for a task queued as `manual-then-auto`, which is
-> passed through unchanged: both gate this leg, but only `manual-then-auto` lets the tasks
-> that session spawns run unattended, and flattening it re-pins the whole chain to
-> `semi-auto`. For a run-as agent, `review` is **prompt-enforced only** — the reference
-> launcher sets `--dangerously-skip-permissions` itself and accepts no permission mode, so
-> `--permission-mode plan` is not reachable. The UI says so on launch rather than implying a
-> tool gate.
+> **Mode vocabulary.** Start sends `auto`, the only mode. A launcher taking `--workflow-mode`
+> receives the task's own `semi-auto | auto | manual-then-auto`, with `manual-then-auto`
+> handed on as `auto` exactly as the dispatcher hands it on; an absent or unrecognised mode
+> is `semi-auto`. The reference launcher sets `--dangerously-skip-permissions` itself and
+> repeats the `manual-then-auto` downgrade, which is harmless.
 
 ### Launch logs and run records
 
 Each launch appends to `~/.claude/comms/artifacts/task-launches/<agent>-<task8>.log`, the
 same shape and directory the reference dispatcher writes, so both are listable together, and
-writes `<agent>-<task8>.json` beside it. The session also receives `FORGE_RUN_ID` and
-`FORGE_TASK_ID` in its environment, which is what makes a trace joinable back to its task.
+writes `<agent>-<task8>.json` beside it. The session also receives `FORGE_RUN_ID`,
+`FORGE_TASK_ID` and `FORGE_WORKFLOW_MODE` in its environment; the first two make a trace
+joinable back to its task.
 
 ### A Start leaves a mark on the task
 
@@ -387,14 +476,15 @@ npm test        # node --test — requires Node 22.18+
 npm run gate:vocabulary   # asserts the queue vocabulary matches task-queue-mcp's main
 npm run gate:corpus       # asserts the launch-policy validator agrees with
                           # task-dispatcher's, over a corpus that repo owns
+npm run gate:argv         # asserts a direct-run Start's argv equals the
+                          # dispatcher's, read from task-dispatcher's main
 ```
 
-Both gates reach the network and fail if they cannot — deliberately; a parity check that
-skips offline has verified nothing. They are **separate** npm scripts and separate CI
-steps because they read different upstreams: a red from one means "edit
-`src/vocabulary.ts`" and a red from the other means "edit `src/launch-policy.ts`". Folding
-them together would let either hide the other, and would make "which upstream moved" a log
-dive.
+All three gates reach the network and fail if they cannot — deliberately; a parity check
+that skips offline has verified nothing. They are **separate** npm scripts and separate CI
+steps because each red is a different instruction: edit `src/vocabulary.ts`, make the
+launch-policy validator match, or make `buildLaunchArgv` match. Folding them together would
+let one hide another, and would make "which upstream moved" a log dive.
 
 `npm run build` is the typecheck gate — `tsc --noEmit` runs first and the bundle only happens if it passes.
 

@@ -31,7 +31,9 @@ export interface RunRecord {
   agent: string;
   /**
    * 'dispatcher' | 'dispatcher-audit' | 'dispatcher-fixer' | 'dispatcher-fixcheck' |
-   * 'plugin' — who started it.
+   * 'dispatcher-return' | 'dispatcher-crossagent' | 'plugin' — who started it. A free
+   * string, rendered raw ("via <value>"): this list is documentation, and a value missing
+   * from it still parses and shows (#1737).
    */
   launched_by: string;
   run_as_user: string | null;
@@ -40,6 +42,12 @@ export interface RunRecord {
   started: string;
   /** For a dispatcher run since task-dispatcher 1.8.0, the pid of its run wrapper. */
   pid: number | null;
+  /**
+   * Field 22 of `/proc/<pid>/stat` when `pid` was recorded (dispatcher records). Lets a
+   * liveness check tell the launched process from a later one that reused its pid. Null for
+   * plugin Starts and older records, which are then judged on presence alone.
+   */
+  pid_start_ticks?: number | null;
   /**
    * The session's own pid, under the dispatcher's run wrapper (task-dispatcher 1.8.0).
    * Parsed so the record round-trips; nothing here renders it. Null for plugin Starts and
@@ -89,6 +97,11 @@ function posInt(v: unknown): number | null {
   return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
 }
 
+/** A recorded start time: any integer, as the dispatcher writes it; anything else is null. */
+function ticks(v: unknown): number | null {
+  return typeof v === 'number' && Number.isInteger(v) ? v : null;
+}
+
 /**
  * Parse a record written by either launcher. Returns null for anything unusable.
  *
@@ -119,9 +132,9 @@ export function parseRunRecord(raw: unknown): RunRecord | null {
     // A pid of 0 or a non-number is not a pid. Left null rather than coerced, so
     // "no pid recorded" and "pid 0" cannot be confused.
     pid: posInt(r.pid),
+    pid_start_ticks: ticks(r.pid_start_ticks),
     child_pid: posInt(r.child_pid),
-    child_pid_start_ticks: typeof r.child_pid_start_ticks === 'number'
-      && Number.isInteger(r.child_pid_start_ticks) ? r.child_pid_start_ticks : null,
+    child_pid_start_ticks: ticks(r.child_pid_start_ticks),
     ended: strOrNull(r.ended),
     exit_code: typeof r.exit_code === 'number' ? r.exit_code : null,
     reaped: strOrNull(r.reaped),
@@ -168,6 +181,82 @@ export function loadRunRecord(
     return null;   // absent or corrupt: the caller falls back to the mtime derivation
   }
   return record ? { path: resolved, record } : null;
+}
+
+/**
+ * What is on disk under a task's run-record name, for the Start route's live-run check.
+ *
+ * loadRunRecord folds "no file" and "a file it could not read" into one null, which is
+ * right for display (the list falls back to the log's mtime) and wrong for a guard: the
+ * Start route used to treat both as "no run" (audit R2-01, task-queue-plugin-qol-2026-12).
+ * This keeps them apart:
+ *   - `absent`: nothing at the name. Nothing is running under it.
+ *   - `unreadable`: something is at the name, but it is not a record this plugin can read
+ *     (unparseable, no `task_id`, or refused by the path guard: a link out of the launch
+ *     directory, say). Both writers rename into place, so this is rare, and the caller
+ *     fails closed on it (see server.ts).
+ *   - `record`: read through the same guard as loadRunRecord.
+ */
+/** A run record is a few hundred bytes; anything past this is not one. */
+export const RUN_RECORD_MAX_BYTES = 64 * 1024;
+
+export type RunRecordState =
+  | { kind: 'absent' }
+  | { kind: 'unreadable'; path: string; reason: string }
+  | { kind: 'record'; loaded: LoadedRunRecord };
+
+export function runRecordState(
+  dir: string,
+  agent: string,
+  taskId: string,
+  allowedPrefixes: string[],
+): RunRecordState {
+  const named = path.join(dir, runRecordFileName(agent, taskId));
+  try {
+    fs.lstatSync(named);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { kind: 'absent' };
+    return { kind: 'unreadable', path: named, reason: `stat failed: ${code ?? 'unknown error'}` };
+  }
+  const resolved = resolveAllowedPath(named, allowedPrefixes);
+  if (!resolved) return { kind: 'unreadable', path: named, reason: 'refused by the path guard' };
+  // The Start route runs this on the server's only thread, so a FIFO here would hang every
+  // request and a device node would run its driver's open (FW-27). lstat first and refuse
+  // anything but a regular file of a sane size, open without following or blocking, and
+  // check the open fd is the file that was lstat'ed. Read at most the cap plus one byte.
+  let text: string;
+  try {
+    const pre = fs.lstatSync(resolved);
+    if (!pre.isFile()) return { kind: 'unreadable', path: named, reason: 'not a regular file' };
+    if (pre.size > RUN_RECORD_MAX_BYTES) return { kind: 'unreadable', path: named, reason: 'larger than a run record' };
+    const fd = fs.openSync(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.dev !== pre.dev || st.ino !== pre.ino) {
+        return { kind: 'unreadable', path: named, reason: 'changed while being opened' };
+      }
+      const buf = Buffer.alloc(RUN_RECORD_MAX_BYTES + 1);
+      let got = 0;
+      for (let n; got < buf.length && (n = fs.readSync(fd, buf, got, buf.length - got, null)) > 0;) got += n;
+      if (got > RUN_RECORD_MAX_BYTES) return { kind: 'unreadable', path: named, reason: 'larger than a run record' };
+      text = buf.subarray(0, got).toString('utf-8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return { kind: 'unreadable', path: named, reason: `read failed: ${(err as NodeJS.ErrnoException).code ?? 'unknown error'}` };
+  }
+  let record: RunRecord | null;
+  try {
+    record = parseRunRecord(JSON.parse(text));
+  } catch {
+    // A fixed reason, not the error's message: JSON.parse quotes the file's text in it, and
+    // the reason goes into the HTTP answer and the log.
+    return { kind: 'unreadable', path: named, reason: 'could not be read as a JSON file' };
+  }
+  if (!record) return { kind: 'unreadable', path: named, reason: 'not a run record' };
+  return { kind: 'record', loaded: { path: resolved, record } };
 }
 
 export interface RunSpan {

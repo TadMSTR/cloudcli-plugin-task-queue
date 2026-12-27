@@ -13,7 +13,10 @@ interface TaskDetailOptions {
   colors: ThemeColors;
   onBack: () => void;
   onApprove: (taskId: string) => void;
-  onStart: (taskId: string, mode: 'review' | 'auto') => void;
+  /** Headless Start. index.ts confirms first, naming the agent. */
+  onStart: (taskId: string, agent: string) => void;
+  /** Copy the Start prompt, to paste into a chat the operator is watching. */
+  onCopyPrompt: (taskId: string) => void;
   onCancel: (taskId: string) => void;
   onPark: (taskId: string) => void;
   onUnpark: (taskId: string) => void;
@@ -28,7 +31,7 @@ interface TaskDetailOptions {
 }
 
 export function renderTaskDetail(container: HTMLElement, opts: TaskDetailOptions): void {
-  const { task, contextPreviews, colors: c, onBack, onApprove, onStart, onCancel, onPark, onUnpark, onAmend, onSetStatus } = opts;
+  const { task, contextPreviews, colors: c, onBack, onApprove, onStart, onCopyPrompt, onCancel, onPark, onUnpark, onAmend, onSetStatus } = opts;
   const isParked = task.status === 'parked';
 
   const sc = statusColor(task.status, c);
@@ -103,8 +106,8 @@ export function renderTaskDetail(container: HTMLElement, opts: TaskDetailOptions
   actions.style.cssText = 'display:flex;gap:8px;margin-bottom:16px;';
 
   if (task.status === 'approved') {
-    actions.appendChild(makeActionButton('Start (Review)', c.accent, c, () => onStart(task.id, 'review')));
-    actions.appendChild(makeActionButton('Start (Auto)', c.warn, c, () => onStart(task.id, 'auto')));
+    actions.appendChild(makeActionButton('Copy start prompt', c.accent, c, () => onCopyPrompt(task.id)));
+    actions.appendChild(makeActionButton('Start (headless)', c.warn, c, () => onStart(task.id, task.target_agent)));
   }
   if (task.status === 'pending-approval' || task.status === 'submitted') {
     actions.appendChild(makeActionButton('Approve', c.ok, c, () => onApprove(task.id)));

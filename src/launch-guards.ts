@@ -36,6 +36,7 @@
 
 import fs from 'node:fs';
 import { isTerminal } from './vocabulary.ts';
+import type { RunRecordState } from './run-record.ts';
 import path from 'node:path';
 
 /**
@@ -57,6 +58,32 @@ export function scrubChildEnv<T extends Record<string, string | undefined>>(env:
   for (const key of Object.keys(env)) {
     if (CHILD_ENV_DROP_PREFIXES.some((prefix) => key.startsWith(prefix))) delete env[key];
   }
+  return env;
+}
+
+/**
+ * The env a Start spawns with: a COPY of the checked env plus the run identity and the
+ * workflow mode, the three variables the dispatcher sets for a direct launch.
+ *
+ * A copy, because for a run-as agent `checked` is `process.env` itself (see
+ * preLaunchEnv), and deleting from it would change the plugin's own environment.
+ *
+ * `FORGE_LAUNCH_KIND` is removed, as the dispatcher pops it. A session reads it as "the
+ * dispatcher started me unattended for this task" and acts without Ted on that basis
+ * (shared-build-review Step 0). A plugin Start is Ted's choice, so a value inherited from
+ * the CloudCLI process env must never reach the session.
+ */
+export function startEnv(
+  checked: NodeJS.ProcessEnv,
+  ids: { workflowMode: string; runId: string; taskId: string },
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...checked,
+    FORGE_WORKFLOW_MODE: ids.workflowMode,
+    FORGE_RUN_ID: ids.runId,
+    FORGE_TASK_ID: ids.taskId,
+  };
+  delete env.FORGE_LAUNCH_KIND;
   return env;
 }
 
@@ -221,5 +248,125 @@ export function launchRefusal(task: { queue_location?: unknown; status?: unknown
   if (location !== 'queue') return `task is in ${location}, not the live queue`;
   const status = typeof task.status === 'string' ? task.status : '';
   if (isTerminal(status)) return `task is ${status}`;
+  // Only `approved`: the dispatcher launches nothing else, and the UI shows Start for nothing
+  // else. Before this the route launched `submitted`, `parked` and `in-progress` tasks too,
+  // so any local process could start a bypass session on work nobody had approved
+  // (audit F-02, task-queue-plugin-qol-2026-12). A Start leaves the task `approved` on
+  // purpose (see recordStartInQueue), so this alone does not stop a second Start:
+  // liveRunRefusal does.
+  if (status !== 'approved') return `task is ${status || 'of unknown status'}, not approved`;
   return null;
+}
+
+/**
+ * Why a Start must not launch, given the run record already on disk for this agent and task,
+ * or null if it may.
+ *
+ * A Start leaves its task at `approved`, so the button is still there after a launch, and a
+ * dispatcher launch is `approved` too until its session claims the task. Since v0.15.0 a
+ * direct-run Start really runs, so a second click started a second unattended session on the
+ * same task in the same project directory (audit F-01). The record the first launch wrote
+ * (plugin or dispatcher; both use the same file name) is the evidence: still open, with a
+ * process that is alive, means a session for this task is running now.
+ *
+ * Alive is judged as task-dispatcher's `run_alive` judges the same records (audit R2-01): the
+ * run's `pid` OR its `child_pid`, each against its recorded start ticks when there are any. A
+ * dispatcher record's `pid` is the run wrapper's, and the session outlives a wrapper killed by
+ * SIGKILL or OOM, so `pid` alone let a Start through while the dispatcher still counted the
+ * run. TWIN of task_dispatcher.cli.run_alive (task-dispatcher origin/main 3231e51); no gate
+ * pins the two yet, #1888 (id 1971) lists it with the other twins.
+ *
+ * `alive` is injected so this stays a pure function. A dead process, no pid or an ended run
+ * do not refuse: the reaper may not have closed the record yet, and a record that only says
+ * "once started" is not a running session.
+ */
+export function liveRunRefusal(
+  taskId: string,
+  record: {
+    task_id: string;
+    ended: string | null;
+    pid: number | null;
+    pid_start_ticks?: number | null;
+    child_pid?: number | null;
+    child_pid_start_ticks?: number | null;
+    launched_by?: string;
+  } | null,
+  alive: (pid: number | null | undefined, startTicks: number | null | undefined) => boolean,
+): string | null {
+  if (!record || record.ended !== null) return null;
+  // The file name carries only the id's first 8 characters; another task sharing them is
+  // not this task's session. (A live record of that other task is R2-02, deferred.)
+  if (record.task_id !== taskId) return null;
+  let livePid: number | null = null;
+  if (alive(record.pid, record.pid_start_ticks)) livePid = record.pid;
+  else if (alive(record.child_pid, record.child_pid_start_ticks)) livePid = record.child_pid ?? null;
+  if (livePid === null) return null;
+  return `a session for this task is already running (pid ${livePid}, `
+    + `started by ${record.launched_by ?? 'unknown'})`;
+}
+
+/**
+ * The Start route's whole decision, or null to launch: the task's own state first
+ * (launchRefusal), then what sits at its run-record name. Pure, so the route is one call that
+ * a test can pin and every branch here is tested (audit R2-03: the route's inline version
+ * passed its wiring tests with the live-run result discarded).
+ *
+ * An unreadable record FAILS CLOSED (audit R2-01): something is at this task's run-record
+ * name and nothing can say whether its session is running. Both writers rename into place,
+ * so it is rare, and the operator can look at the file and remove it. Failing open would also
+ * let the launch overwrite it unread.
+ */
+export function startRefusal(
+  taskId: string,
+  task: { queue_location?: unknown; status?: unknown },
+  onDisk: RunRecordState,
+  alive: (pid: number | null | undefined, startTicks: number | null | undefined) => boolean,
+): string | null {
+  const taskRefusal = launchRefusal(task);
+  if (taskRefusal) return taskRefusal;
+  if (onDisk.kind === 'unreadable') {
+    return `its run record exists but can't be read (${onDisk.reason}); `
+      + `check ${onDisk.path} and remove it if no session for this task is running`;
+  }
+  return liveRunRefusal(taskId, onDisk.kind === 'record' ? onDisk.loaded.record : null, alive);
+}
+
+/**
+ * Field 22 of `/proc/<pid>/stat`, the process's start time in clock ticks since boot, or
+ * null when there is no such process (or the file can't be parsed). TWIN of
+ * task_dispatcher.run_wrap.pid_start_ticks. Field 2 (comm) is parenthesised and may hold
+ * spaces and ')', so the fields are split after the LAST ')'.
+ */
+export function pidStartTicks(pid: number, readStat: (p: string) => string = (p) => fs.readFileSync(p, 'latin1')): number | null {
+  let data: string;
+  try {
+    data = readStat(`/proc/${pid}/stat`);
+  } catch {
+    return null;
+  }
+  const close = data.lastIndexOf(')');
+  if (close < 0) return null;
+  const rest = data.slice(close + 1).trim().split(/\s+/);
+  const field = rest[19];   // field 22 overall; the slice drops fields 1 and 2
+  if (field === undefined || !/^[0-9]+$/.test(field)) return null;
+  return Number(field);
+}
+
+/**
+ * Whether `pid` names a live process that is still the one launched: TWIN of
+ * task_dispatcher.cli.pid_alive. Read from /proc, not `kill(pid, 0)`: /proc/<pid>/stat is
+ * world-readable, so a run-as launch's root-owned sudo pid reads as alive without the EPERM
+ * special case. With recorded start ticks, a different start time is a reused pid and reads
+ * as dead; with none (plugin records, older ones), presence decides.
+ */
+export function pidAlive(
+  pid: number | null | undefined,
+  startTicks: number | null | undefined = null,
+  readStat?: (p: string) => string,
+): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  const current = pidStartTicks(pid, readStat);
+  if (current === null) return false;
+  if (typeof startTicks === 'number' && Number.isInteger(startTicks)) return current === startTicks;
+  return true;
 }

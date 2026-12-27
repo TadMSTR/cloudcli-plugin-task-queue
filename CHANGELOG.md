@@ -2,6 +2,86 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.0] - 2026-12-27
+
+Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,
+and one permission change: a Start now runs its session with permission checks bypassed, as
+the dispatcher does (see Security). Two API changes come with it: `POST /tasks/:id/start`
+answers `409` for a task that isn't `approved` or whose session is still running, and every
+route answers `403` to a non-JSON `POST` or a foreign `Origin`. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older servers.
+
+### Fixed
+
+- **Start can run a task.** Both buttons were broken. Auto launched a direct-run agent with
+  `--permission-mode default`, so every tool call waited for an approval a headless `-p`
+  session can never get (#588 (id 671)). Review used `--permission-mode plan`, which refuses
+  MCP calls, so the first `get_task` was refused (#1018 (id 1101), seen in
+  `writer-45bcd640.log` on 2026-12-11). A direct-run Start now uses task-dispatcher's argv,
+  `claude -p --dangerously-skip-permissions <prompt>`.
+- **A Start hands the session its workflow mode.** `FORGE_WORKFLOW_MODE` is set in the
+  direct-run env, as the dispatcher sets it: the task's own mode, with `manual-then-auto`
+  handed on as `auto` (`childWorkflowMode`, a TWIN of `child_workflow_mode()`). The run-as
+  `--workflow-mode` flag takes the same value. Before this, a direct-run session had no mode
+  for its child tasks, and an Auto Start passed `auto` to a run-as launcher whatever the
+  task said. An inherited `FORGE_LAUNCH_KIND` is dropped.
+
+### Changed
+
+- **Review mode is removed; Copy start prompt replaces it.** There is one Start, labelled
+  **Start (headless)**, which confirms first, naming the agent. **Copy start prompt** (row
+  and detail view) copies the same prompt (`startPrompt`) to paste into a chat. A refused
+  clipboard shows the text selected instead. `POST /tasks/:id/start` refuses
+  `mode: "review"` with a 400; an absent mode is `auto`.
+- **The list pages.** It is an Open section (every non-terminal task) and a Recent section
+  (finished tasks, newest first, 50 per page, Newer / Older). An agent, status or type
+  filter makes one flat paged list. The backend's `/tasks` takes `limit` and `offset`.
+  Against task-queue-mcp before 0.22.0 it reads page 1 without `offset` and says so.
+- **The tab remembers its view** across switches to a chat (`view-state.ts`,
+  `sessionStorage` key `cloudcli-plugin-task-queue:view:v1`): selected task and run,
+  filters, page, scroll per view, dead-letters toggle. Validated field by field; a restored
+  selection is re-read through the API.
+- `server.ts` uses `types.ts`'s `Task` instead of its own looser copy (#569 (id 652)).
+  `types.ts` gains `queue_location`.
+- The `launched_by` list in `run-record.ts` names `dispatcher-return` and
+  `dispatcher-crossagent` (#1737 (id 1820)). Nothing enumerates the values; a test pins
+  that both parse and render as written.
+- `launch-policy.ts` no longer says the roster ships "beside the dispatcher" (#549 (id 632)).
+- The copy fallback box is one at a time and goes at unmount; a read still pending at
+  unmount no longer renders or saves the view; a failed page read keeps the page number of
+  the rows on screen (CodeRabbit CR-01, CR-02, CR-03).
+
+### Added
+
+- `npm run gate:argv`, its own CI step: reads task-dispatcher's direct-run argv from its
+  `main` and fails if a Start's differs. It fails against v0.14.0.
+
+### Security
+
+- A plugin Start now runs with permission checks bypassed, as every dispatcher launch does.
+  It gets no more reach than a dispatcher launch of the same task. The managed settings'
+  `permissions.deny` rules apply in bypass mode; a PreToolUse hook there blocks only if it
+  enforces rather than logs.
+- **`POST /tasks/:id/start` launches only an `approved` task, and only one session at a
+  time.** It used to launch any non-terminal task, and a second Start on the same task (the
+  button stays after a launch, because the task stays `approved`) ran a second session. It
+  now answers `409` for any other status, while an open run record for the task has a live
+  `pid` or `child_pid` (each checked against its recorded start time, as task-dispatcher's
+  `run_alive` does), and when a file at the task's run-record name can't be read. The tab re-reads the task after a Start. The confirm dialog guards the
+  operator's own click; the port trusts every local process as the operator (audit F-01,
+  F-02).
+- **A cross-site browser request is refused (`403`):** a `POST` that isn't
+  `application/json`, or any request with an `Origin` not on the allowlist
+  (`crossSiteRefusal`). A `GET` with no `Origin` passes; no `GET` route changes state. The Host check alone did not stop a page on another origin POSTing
+  a simple request to `127.0.0.1:<port>` (CodeRabbit CR-04).
+- Copy start prompt copies nothing for an id that isn't the route id shape; `startPrompt`
+  checks it (audit F-03).
+- **The backend refuses any request whose `Host` is not a loopback name at its own port**
+  (`loopbackHost`, KB NE-22), on every route and the WebSocket upgrade. Its routes have no
+  auth of their own, and loopback binding does not stop a DNS-rebound page in the
+  operator's browser from reaching them; with Start now launching a working session, that
+  matters more. CloudCLI's proxy always sends `127.0.0.1:<port>`.
+- `npm audit --omit=optional`: 0 vulnerabilities; esbuild is 0.28.2 (#1373 (id 1456)).
+
 ## [0.14.0] - 2026-12-16
 
 Programme `fixcheck-lane-2026-12` part 3, #559 (id 642), #1716 (id 1799). Pairs with

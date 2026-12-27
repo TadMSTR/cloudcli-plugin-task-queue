@@ -184,6 +184,10 @@ test('the watcher invalidates the shared list on the raw event, before its debou
 
 test('only the unfiltered list is shared; filtered and dead-letter reads are their own', () => {
   assert.match(serverCode, /new SharedRead\(\(\) => listTasks\(\)\)/);
-  assert.match(serverCode, /Object\.keys\(filters\)\.length === 0\s*\?\s*await unfilteredList\.get\(\)\s*:\s*await listTasks\(filters\)/);
+  // Unfiltered AND unpaged (v0.15.0): a page of the Recent section is its own query too.
+  assert.match(
+    serverCode,
+    /Object\.keys\(filters\)\.length === 0 && limit === undefined && offset === undefined\s*\?\s*await unfilteredList\.get\(\)\s*:\s*await listTasks\(filters, \{ limit, offset \}\)/,
+  );
   assert.match(serverCode, /listTasks\(\{ status: 'failed', include_dead_letters: true \}\)/);
 });

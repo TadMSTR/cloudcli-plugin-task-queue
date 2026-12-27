@@ -111,32 +111,28 @@ test('isWorkflowMode accepts the vocabulary and nothing else', () => {
   assert.equal(isWorkflowMode(undefined), false);
 });
 
-test('a review Start preserves a queued manual-then-auto instead of flattening it', () => {
-  // Flattening it to `semi-auto` pins every task the session spawns back to `semi-auto`,
-  // which is exactly what vikunja#533 added the mode to stop.
-  assert.equal(toWorkflowMode('review', 'manual-then-auto'), 'manual-then-auto');
-  assert.equal(toWorkflowMode('review', 'semi-auto'), 'semi-auto');
-  assert.equal(toWorkflowMode('review', undefined), 'semi-auto');
-  assert.equal(toWorkflowMode('review'), 'semi-auto');
-});
-
-test('an explicit auto Start still wins over the queued mode', () => {
+test('a Start hands on the queued mode as the dispatcher does, never flattening it', () => {
+  // manual-then-auto gates only the leg being started; its children run auto (vikunja#533).
+  // Flattening it to semi-auto would pin every task the session spawns back to semi-auto.
   assert.equal(toWorkflowMode('auto', 'manual-then-auto'), 'auto');
-  assert.equal(toWorkflowMode('auto', 'semi-auto'), 'auto');
+  assert.equal(toWorkflowMode('auto', 'semi-auto'), 'semi-auto');
+  assert.equal(toWorkflowMode('auto', undefined), 'semi-auto');
+  assert.equal(toWorkflowMode('auto'), 'semi-auto');
 });
 
-test('the queued mode reaches the launcher argv, and is explained in the note', () => {
+test('the handed-on mode reaches the launcher argv', () => {
   const entry: AgentLaunch = {
     projectDir: '/home/testuser/.claude/projects/steward',
     runAsUser: 'agent-steward',
     launcher: '/usr/local/sbin/forge/run-steward.sh',
   };
-  const { argv, note } = buildLaunchArgv(entry, 'review', 'do the thing', '', 'manual-then-auto');
+  // The dispatcher passes child_workflow_mode() here too. run-steward.sh repeats the same
+  // downgrade, and repeating it is harmless: auto stays auto.
+  const { argv } = buildLaunchArgv(entry, 'auto', 'do the thing', '', 'manual-then-auto');
   assert.deepEqual(argv, [
     'sudo', '-n', '-u', 'agent-steward',
     '/usr/local/sbin/forge/run-steward.sh',
-    '--workflow-mode', 'manual-then-auto',
+    '--workflow-mode', 'auto',
     '--', 'do the thing',
   ]);
-  assert.match(note ?? '', /manual-then-auto/);
 });

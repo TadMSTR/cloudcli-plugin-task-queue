@@ -47,7 +47,16 @@ src/
                         source wins on times, what a missing record means, and
                         what gets said when nothing is known.
   launch-policy.ts      Reads and validates the shared launch roster, and builds
-                        the spawn argv. Same extraction reason.
+                        the spawn argv (the dispatcher's, gated by gate:argv) and
+                        the workflow mode a Start hands on. Same extraction reason.
+  start-prompt.ts       The Start prompt, one function used by the spawn and by
+                        Copy start prompt. Import-free, so the UI bundle can use it.
+  paging.ts             The list's Open/Recent split, page maths, the old-server
+                        `offset` fallback, and the /tasks route's integer parsing.
+                        Pure, imported by both server.ts and index.ts.
+  view-state.ts         The view kept across tab switches in sessionStorage:
+                        validated field by field on the way in, ids only, every
+                        storage access guarded. Pure apart from sessionStore().
   vocabulary.ts         The task-queue vocabulary (statuses, task types, workflow
                         modes) plus the UI maps keyed BY it. One copy, gated
                         against task-queue-mcp's main. See the invariant below.
@@ -66,6 +75,12 @@ src/
                         can be tested; that script exits at module scope.
     vocabulary-parity.ts  CI gate: fetches task-queue-mcp `main` and asserts the
                         vocabulary matches. Own npm script, own CI step.
+    launch-policy-corpus.ts  CI gate: runs task-dispatcher's launch-policy corpus
+                        through validateLaunchPolicy. Own npm script, own CI step.
+    dispatcher-argv.ts  Extracts task-dispatcher's `argv = ["claude", ...]` literal
+                        from its source, without executing any. Tested on its own.
+    launch-argv-parity.ts  CI gate: a direct-run Start's argv must equal that
+                        literal on task-dispatcher's `main`. Own npm script and step.
   tests/                node --test
 ```
 

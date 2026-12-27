@@ -236,6 +236,23 @@ test('a record with no readable log still renders — the audit launcher', () =>
   assert.equal(view.outcome, 'ended, exit code unknown');
 });
 
+test('dispatcher-return and dispatcher-crossagent records parse and render as written (#1737)', () => {
+  // launched_by is a free string, shown raw as "via <value>". Nothing enumerates it, so a
+  // value this plugin has never heard of must still come through untouched.
+  for (const launched_by of ['dispatcher-return', 'dispatcher-crossagent']) {
+    const r = parseRunRecord({
+      run_id: 'r', task_id: TASK, agent: 'developer', launched_by,
+      pid: 100, started: '2026-12-17T10:00:00.000Z', ended: '2026-12-17T10:05:00.000Z',
+      exit_code: 0, reaped: 'exited', log_path: '/l.log',
+    });
+    assert.ok(r, launched_by);
+    assert.equal(r.launched_by, launched_by);
+    const view = toHeadlessRunView(sources({ agent: 'developer', record: r }));
+    assert.equal(view.launched_by, launched_by);
+    assert.equal(view.outcome, 'exit 0');
+  }
+});
+
 test('the record wins on times over the log file', () => {
   // The 26 logs copy-migrated on 2026-08-27 have a birthtime months after their mtime.
   // A record knows when the process started and needs no such defence.
@@ -325,7 +342,7 @@ test('two open runs sort most-recently-started first', () => {
 // place, so the read was extracted here rather than the gap being accepted.
 
 import os from 'node:os';
-import { loadRunRecord } from '../run-record.ts';
+import { loadRunRecord, runRecordState } from '../run-record.ts';
 
 function tmpdir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'run-record-test-'));
@@ -412,13 +429,16 @@ test('loadRunRecord takes a full task id or an 8-char prefix', () => {
 
 import { toStartMode, START_MODES } from '../launch-policy.ts';
 
-test('an absent mode keeps the review default', () => {
-  // The safe leg: read the task and wait. Long-standing behaviour, not a new guess.
-  assert.equal(toStartMode(undefined), 'review');
-  assert.equal(toStartMode(null), 'review');
+test('an absent mode is auto, the only mode since review was removed', () => {
+  assert.equal(toStartMode(undefined), 'auto');
+  assert.equal(toStartMode(null), 'auto');
 });
 
-test('both real modes survive', () => {
+test('the removed review mode is refused, never run as auto', () => {
+  assert.equal(toStartMode('review'), null);
+});
+
+test('every real mode survives', () => {
   for (const m of START_MODES) assert.equal(toStartMode(m), m);
 });
 
@@ -435,4 +455,77 @@ test('an arbitrary string cannot ride into a persisted history note', () => {
   // the control API persists into the task's history.
   assert.equal(toStartMode('review"; DROP'), null);
   assert.equal(toStartMode('<img src=x onerror=1>'), null);
+});
+
+// ── runRecordState: absent vs unreadable, for the Start route (audit R2-01) ──
+
+test('runRecordState: no file is absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  assert.deepEqual(runRecordState(dir, 'developer', TASK, [dir]), { kind: 'absent' });
+});
+
+test('runRecordState: a readable record is a record', () => {
+  const dir = fs.realpathSync(tmpdir());
+  writeRecord(dir, 'developer', TASK, { pid: 4242 });
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'record');
+  assert.equal(st.kind === 'record' ? st.loaded.record.pid : 0, 4242);
+});
+
+test('runRecordState: corrupt JSON, a non-record and a guard-refused link are unreadable', () => {
+  const dir = fs.realpathSync(tmpdir());
+  const file = path.join(dir, runRecordFileName('developer', TASK));
+  fs.writeFileSync(file, '{"task_id": "secret-text-here');
+  const corrupt = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(corrupt.kind, 'unreadable');
+  // A fixed reason: the file's text never reaches the HTTP answer or the log.
+  assert.ok(corrupt.kind === 'unreadable' && !corrupt.reason.includes('secret-text-here'));
+  fs.writeFileSync(file, JSON.stringify({ agent: 'developer' }));
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+  fs.unlinkSync(file);
+  const outside = fs.realpathSync(tmpdir());
+  fs.writeFileSync(path.join(outside, 'r.json'), JSON.stringify(record({ task_id: TASK })));
+  fs.symlinkSync(path.join(outside, 'r.json'), file);
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+});
+
+test('runRecordState: a dangling link is unreadable, not absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  fs.symlinkSync(path.join(dir, 'nowhere.json'), path.join(dir, runRecordFileName('developer', TASK)));
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+});
+
+test('runRecordState: an lstat error other than ENOENT is unreadable, not absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  const notADir = path.join(dir, 'file');
+  fs.writeFileSync(notADir, '');
+  const st = runRecordState(notADir, 'developer', TASK, [dir]);   // ENOTDIR
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /ENOTDIR/);
+});
+
+test('parseRunRecord keeps pid_start_ticks', () => {
+  assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 123 })?.pid_start_ticks, 123);
+  assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 'x' })?.pid_start_ticks, null);
+});
+
+// FW-27: the Start route reads this on the server's only thread. A FIFO must not block it,
+// and an oversized file is not a record.
+import { execFileSync } from 'node:child_process';
+import { RUN_RECORD_MAX_BYTES } from '../run-record.ts';
+
+test('runRecordState: a FIFO at the record name is unreadable, without blocking', () => {
+  const dir = fs.realpathSync(tmpdir());
+  execFileSync('mkfifo', [path.join(dir, runRecordFileName('developer', TASK))]);
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /not a regular file/);
+});
+
+test('runRecordState: a file larger than a run record is unreadable', () => {
+  const dir = fs.realpathSync(tmpdir());
+  fs.writeFileSync(path.join(dir, runRecordFileName('developer', TASK)), ' '.repeat(RUN_RECORD_MAX_BYTES + 1));
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /larger than a run record/);
 });

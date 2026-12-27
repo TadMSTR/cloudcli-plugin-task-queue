@@ -16,19 +16,21 @@ import {
   type ControlApiOptions,
 } from './control-api.ts';
 import { loadToken, tokenPath, type TokenResult } from './queue-token.ts';
-import { evaluateUpgrade, allowedOrigins } from './ws-guard.ts';
+import { evaluateUpgrade, allowedOrigins, loopbackHost, crossSiteRefusal } from './ws-guard.ts';
 import { resolveAllowedPath } from './path-guard.ts';
 import { SharedRead, invalidatingWrite } from './shared-read.ts';
 import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
-import type { DeadLetter, HeadlessRun, HeadlessRunDetail } from './types.ts';
+import { readPage, queryInt } from './paging.ts';
+import type { DeadLetter, HeadlessRun, HeadlessRunDetail, Task } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
-import { preLaunchEnv, launchRefusal } from './launch-guards.ts';
+import { preLaunchEnv, pidAlive, startEnv, startRefusal } from './launch-guards.ts';
 import {
   loadRunRecord,
   outcomeLabel,
   toHeadlessRunView,
   compareRuns,
+  runRecordState,
   type RunRecord,
 } from './run-record.ts';
 import {
@@ -48,6 +50,8 @@ import {
   launchLogName,
   runRecordFileName,
   toStartMode,
+  toWorkflowMode,
+  startPrompt,
   START_MODES,
   lookupAgent,
   LaunchPolicyError,
@@ -141,51 +145,50 @@ const LAUNCH_POLICY: { policy: LaunchPolicy | null; error: string | null } = (()
 
 // ── Task reads (task-queue-mcp read API) ──────────────────────────────
 
-// Deliberately looser than the `Task` in types.ts: this is whatever the API returned, so
-// every field is optional and unknown keys pass through to the client untouched. The UI
-// side gets the strict shape. Only the fields this file actually reads are named.
-interface Task {
-  id?: string;
-  task_type?: string;
-  target_agent?: string;
-  status?: string;
-  summary?: string;
-  created?: unknown;
-  queue_location?: string;
-  /** Passed to the launcher on Start so a `manual-then-auto` task keeps its chain. */
-  workflow_mode?: string;
-  payload?: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
 interface TaskPage {
   tasks: Task[];
   /** How many records matched, which may exceed tasks.length. */
   count: number;
-  /** True when the API's page limit cut records off. Rendered, never hidden. */
+  /** True when records remain past this page. Rendered, never hidden. */
   truncated: boolean;
+  /**
+   * Set when an `offset` was asked for and the API predates it (task-queue-mcp < 0.22.0):
+   * these rows are page 1, whatever offset was asked for. See paging.ts.
+   */
+  offsetUnsupported?: boolean;
 }
 
 /**
- * One page of tasks from GET /tasks, at the API's page ceiling.
+ * One page of tasks from GET /tasks: at the API's page ceiling unless `limit` is given, from
+ * `offset` when it is.
  *
  * The API applies the queue's own rules: open work is listed however old it is, finished
  * work ages out at its ttl_days, and dead letters are excluded unless asked for. Before
  * v0.11.0 this function globbed the queue directory and applied none of them.
+ *
+ * An `offset` an old API refuses is dropped and the page marked `offsetUnsupported`
+ * (readPage in paging.ts).
  */
 async function listTasks(
   filters: { target_agent?: string; status?: string; task_type?: string; include_dead_letters?: boolean } = {},
+  paging: { limit?: number; offset?: number } = {},
 ): Promise<TaskPage> {
-  const result = await queueGet(tasksQuery({ ...filters, limit: LIST_PAGE_MAX }), apiOpts());
+  const { result, offsetUnsupported } = await readPage(
+    (params) => queueGet(tasksQuery({ ...filters, ...params }), apiOpts()),
+    { limit: paging.limit ?? LIST_PAGE_MAX, offset: paging.offset },
+  );
   if (result.status !== 200) throw new QueueReadError(502, apiErrorMessage(result));
   const data = result.data as Partial<TaskPage>;
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
-  const page = {
+  const page: TaskPage = {
     tasks,
     count: typeof data.count === 'number' ? data.count : tasks.length,
     truncated: data.truncated === true,
+    ...(offsetUnsupported ? { offsetUnsupported: true } : {}),
   };
-  if (page.truncated) {
+  // Only an unpaged read is "truncated" in the sense worth logging: a paged one is cut by
+  // design, and its next page is a click away.
+  if (page.truncated && paging.offset === undefined) {
     process.stderr.write(
       `[task-queue] task list truncated: ${page.tasks.length} of ${page.count} matching records returned\n`,
     );
@@ -251,7 +254,9 @@ async function listDeadLetters(): Promise<{ deadLetters: DeadLetter[]; truncated
   const deadLetters: DeadLetter[] = [];
   for (const t of page.tasks) {
     if (t.queue_location !== 'dead-letters') continue;
-    const dl = toDeadLetter(t as Record<string, unknown>);
+    // A wire record, typed as types.ts's Task but never validated as one; toDeadLetter
+    // checks every field it reads.
+    const dl = toDeadLetter(t as unknown as Record<string, unknown>);
     if (dl) deadLetters.push(dl);
   }
   return { deadLetters, truncated: page.truncated };
@@ -380,7 +385,7 @@ function closeRunRecord(
  */
 async function recordStartInQueue(
   taskId: string,
-  taskData: Record<string, unknown>,
+  taskData: Task,
   mode: StartMode,
 ): Promise<void> {
   const current = typeof taskData.status === 'string' ? taskData.status : '';
@@ -390,7 +395,7 @@ async function recordStartInQueue(
   const { status, data } = await mutate(taskId, 'status', {
     status: current,
     allow_override: true,
-    note: `Session launched from CloudCLI in ${mode} mode`,
+    note: `Headless session launched from CloudCLI (${mode}, dispatcher argv)`,
   });
   if (status !== 200) {
     console.error(
@@ -409,7 +414,7 @@ function launchSession(
   targetAgent: string,
   mode: StartMode,
   queuedMode?: string,
-): { ok: boolean; error?: string; note?: string } {
+): { ok: boolean; error?: string } {
   if (!VALID_ID.test(taskId)) return { ok: false, error: `Invalid task id: ${taskId}` };
 
   if (!LAUNCH_POLICY.policy) {
@@ -444,11 +449,8 @@ function launchSession(
     claudeBin = resolved;
   }
 
-  const prompt = mode === 'review'
-    ? `You have a pending task (id=${taskId}). Read it from task-queue-mcp via get_task. Present a summary of the work entailed. Do NOT begin execution — wait for operator approval.`
-    : `You have a pending task (id=${taskId}). Read it from task-queue-mcp via get_task. Claim it (update status to in-progress), then execute the task.`;
-
-  const { argv, note } = buildLaunchArgv(entry, mode, prompt, claudeBin, queuedMode);
+  const prompt = startPrompt(taskId);
+  const { argv } = buildLaunchArgv(entry, mode, prompt, claudeBin, queuedMode);
 
   // Refuse a session that cannot possibly authenticate, and say which credential is
   // missing — the same two guards task-dispatcher applies, ported in Phase 5.6. Without
@@ -486,11 +488,17 @@ function launchSession(
       stdio: ['ignore', logFd, logFd],
       detached: true,
       // The run identity, so a Langfuse trace can be joined back to the task that paid
-      // for it. Same two names the dispatcher uses; a run-as agent gets them from its
-      // launcher's flags instead, because sudo scrubs the environment.
+      // for it, and the workflow mode the session's own submit_task calls inherit
+      // (dispatcher propagation site 1). Same names and values the dispatcher sets; a
+      // run-as agent gets them from its launcher's flags instead, because sudo scrubs
+      // the environment. startEnv drops FORGE_LAUNCH_KIND: see its comment.
       // guard.env, not process.env: the environment that was CHECKED must be the one
       // that is used, or the guard is checking a different process than it protects.
-      env: { ...guard.env, FORGE_RUN_ID: runId, FORGE_TASK_ID: taskId },
+      env: startEnv(guard.env, {
+        workflowMode: toWorkflowMode(mode, queuedMode),
+        runId,
+        taskId,
+      }),
     });
 
     child.on('error', (err) => {
@@ -533,7 +541,7 @@ function launchSession(
     });
 
     child.unref();
-    return note ? { ok: true, note } : { ok: true };
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: `spawn failed: ${(err as Error).message}` };
   } finally {
@@ -807,11 +815,37 @@ wss.on('connection', (ws) => {
   ws.on('close', () => clients.delete(ws));
 });
 
+/** This server's own port, once listening. 0 before that, which no Host matches. */
+function ownPort(): number {
+  const addr = server.address();
+  return addr && typeof addr === 'object' ? addr.port : 0;
+}
+
 const server = http.createServer(async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  // Before anything else, including /health: a DNS-rebound browser page must reach no
+  // route at all (see loopbackHost).
+  if (!loopbackHost(req.headers.host, ownPort())) {
+    process.stderr.write('[task-queue] request refused: Host is not this loopback port\n');
+    res.statusCode = 421;
+    res.end(JSON.stringify({ error: 'misdirected request' }));
+    return;
+  }
+  const crossSite = crossSiteRefusal(
+    req.method,
+    req.headers['content-type'],
+    req.headers.origin,
+    allowedOrigins(),
+  );
+  if (crossSite) {
+    process.stderr.write(`[task-queue] request refused: ${crossSite}\n`);
+    res.statusCode = 403;
+    res.end(JSON.stringify({ error: 'forbidden' }));
+    return;
+  }
+
   const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
   const pathname = url.pathname;
-
-  res.setHeader('Content-Type', 'application/json');
 
   try {
     // Health
@@ -833,12 +867,21 @@ const server = http.createServer(async (req, res) => {
       if (agent) filters.target_agent = agent;
       if (status) filters.status = status;
       if (taskType) filters.task_type = taskType;
+      const limit = queryInt(url.searchParams.get('limit'), 1, LIST_PAGE_MAX);
+      const offset = queryInt(url.searchParams.get('offset'), 0, Number.MAX_SAFE_INTEGER);
+      if (limit === null || offset === null) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: `limit must be 1-${LIST_PAGE_MAX} and offset 0 or more` }));
+        return;
+      }
 
-      // The UI's own list read has no filters, and shares its upstream read with the
-      // concurrent /headless-runs request. A filtered call is its own query.
-      const page = Object.keys(filters).length === 0
+      // An unfiltered, unpaged read shares its upstream read with a concurrent
+      // /headless-runs request. Everything else is its own query: the tab's own list
+      // reads (the Open and Recent sections, a filtered page) always carry a filter or a
+      // page since v0.15.0.
+      const page = Object.keys(filters).length === 0 && limit === undefined && offset === undefined
         ? await unfilteredList.get()
-        : await listTasks(filters);
+        : await listTasks(filters, { limit, offset });
       res.end(JSON.stringify(page));
       return;
     }
@@ -889,8 +932,9 @@ const server = http.createServer(async (req, res) => {
       // Validated, not type-asserted. `as {mode: StartMode}` is a compile-time claim and
       // no runtime check, and this value now reaches a task's persisted history note via
       // recordStartInQueue. An unparseable body is refused here too rather than falling
-      // through to the `review` default — the mutation routes below already do this, and
-      // a Start is the one route where guessing has a visible consequence.
+      // through to the default — the mutation routes below already do this, and a Start
+      // is the one route where guessing has a visible consequence. A body naming the
+      // removed `review` mode is refused by toStartMode, never run as `auto`.
       let mode: StartMode | null;
       try {
         mode = toStartMode((body ? JSON.parse(body) : {})?.mode);
@@ -907,7 +951,16 @@ const server = http.createServer(async (req, res) => {
       }
       const taskData = await getTask(startMatch[1]);
       if (!taskData) { res.statusCode = 404; res.end(JSON.stringify({ error: 'task not found' })); return; }
-      const refusal = launchRefusal(taskData);
+      // From here to the run record launchSession writes is one synchronous run (no await
+      // between them), so two Starts racing in this process can't both pass the live-run
+      // check. A dispatcher launch is another process; the claim gate covers that one.
+      const onDisk = typeof taskData.target_agent === 'string'
+        ? runRecordState(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)
+        : { kind: 'absent' as const };
+      if (onDisk.kind === 'unreadable') {
+        console.error(`[task-queue] Start of ${startMatch[1]}: run record ${onDisk.path} unreadable (${onDisk.reason})`);
+      }
+      const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);
       if (refusal) {
         res.statusCode = 409;
         res.end(JSON.stringify({ ok: false, error: `not launching: ${refusal}` }));
@@ -1001,6 +1054,12 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 
 // WebSocket upgrade — see ws-guard.ts for the rule and why it is shaped this way.
 server.on('upgrade', (req, socket, head) => {
+  if (!loopbackHost(req.headers.host, ownPort())) {
+    process.stderr.write('[task-queue] ws upgrade refused — Host is not this loopback port\n');
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   const decision = evaluateUpgrade(
     req.socket.remoteAddress,
     req.headers.origin,

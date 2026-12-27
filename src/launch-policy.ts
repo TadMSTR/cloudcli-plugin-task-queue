@@ -5,7 +5,9 @@
  * copy of a table `task-dispatcher.py` also spelled twice. It never gained a steward
  * entry, so the Start button could not launch steward at all — that drift IS
  * vikunja#523. The literal is deleted; both consumers now read one file,
- * `~/scripts/agent-launch.yml`, which ships in host-forge/scripts beside the dispatcher.
+ * `~/scripts/agent-launch.yml`. It lives in the host-forge/scripts repo and is deployed
+ * to ~/scripts with the rest of that tree; task-dispatcher is a separate repo that reads
+ * the deployed copy, exactly as this plugin does.
  *
  * Extracted from server.ts for the same reason control-api.ts and ws-guard.ts were:
  * server.ts calls server.listen() at import time, so a test importing it boots a
@@ -21,7 +23,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { load as yamlLoad } from 'js-yaml';
-import type { WorkflowMode } from './vocabulary.ts';
+import { isWorkflowMode, type WorkflowMode } from './vocabulary.ts';
 
 // Closed sets. A policy file cannot introduce a user, a launcher directory, or a
 // project root outside these — it selects from them.
@@ -186,28 +188,38 @@ export function loadLaunchPolicy(filePath: string, home: string): LaunchPolicy {
 
 // ── Launch mode vocabulary ───────────────────────────────────────────────────
 
-/** What the plugin's Start button sends. */
-export type StartMode = 'review' | 'auto';
+/**
+ * What the plugin's Start button sends. One value since v0.15.0.
+ *
+ * `review` was removed. It could not work for any agent: for a directly-launched agent it
+ * meant `--permission-mode plan`, which allows only read-only built-ins, so the session's
+ * first MCP call (`get_task`) was refused and it exited having read nothing (#1018). For a
+ * run-as agent it was only ever a sentence in the prompt, because the launcher sets
+ * `--dangerously-skip-permissions` itself. The interactive case it stood for is served by
+ * Copy start prompt, which hands the prompt to a chat the operator is watching.
+ */
+export type StartMode = 'auto';
 
 /** The closed set behind StartMode, so the type can be checked at runtime too. */
-export const START_MODES: readonly StartMode[] = ['review', 'auto'];
+export const START_MODES: readonly StartMode[] = ['auto'];
 
 /**
  * A `mode` off the wire, or null if it is not one.
  *
  * `POST /tasks/:id/start` used to type-ASSERT its body (`JSON.parse(body) as {mode}`),
- * which is a compile-time claim and no runtime check at all. That was harmless while the
- * value only ever reached `=== 'review'` comparisons that fell through safely — but the
- * run-record build gave it a second consumer that writes it into a task's PERSISTED
- * history note, and a value that lands in a durable record deserves a validator.
+ * which is a compile-time claim and no runtime check at all. The value is written into a
+ * task's persisted history note (recordStartInQueue), and a value that lands in a durable
+ * record deserves a validator.
  *
- * ABSENT IS NOT INVALID. An omitted mode keeps the long-standing `review` default: the
- * safe leg, the one that reads the task and waits. A PRESENT but unrecognised mode is
- * null and the caller must refuse it — defaulting there would silently downgrade an
- * operator who asked for `auto`, turning a typo into a session that quietly does nothing.
+ * ABSENT IS NOT INVALID: an omitted mode is `auto`, the only mode. It used to mean
+ * `review`, the safe leg; with review gone there is nothing else for absent to mean, and
+ * the confirm step in the UI is what stands between a click and an unattended session.
+ * A PRESENT but unrecognised mode, `review` included, is null and the caller must refuse
+ * it. An old client asking for review must be told review is gone, not handed a session
+ * that runs the task.
  */
 export function toStartMode(raw: unknown): StartMode | null {
-  if (raw === undefined || raw === null) return 'review';
+  if (raw === undefined || raw === null) return 'auto';
   return (START_MODES as readonly string[]).includes(raw as string) ? (raw as StartMode) : null;
 }
 /**
@@ -217,43 +229,61 @@ export function toStartMode(raw: unknown): StartMode | null {
 export type { WorkflowMode };
 
 /**
- * The plugin's Start vocabulary is not the queue's. `review` is a UI word for "let me
- * see it before it runs"; the queue's nearest value is `semi-auto`. Mapped explicitly
- * rather than passed through: `review` is not in task-queue-mcp's VALID_WORKFLOW_MODES,
- * and run-steward.sh would reject it by name. See vikunja#533 for the wider unification.
+ * The mode a task spawned by this task should inherit.
  *
- * `queuedMode` is the mode the task was SUBMITTED with, and it exists for exactly one
- * value. `manual-then-auto` gates its own leg like `semi-auto` but hands `auto` to
- * everything the session spawns; run-steward.sh implements that downgrade and rejects
- * nothing here. Collapsing it to `semi-auto` on the way out — which is what this function
- * did before #543 — silently pins every downstream handoff back to `semi-auto`, which is
- * the failure vikunja#533 added the mode to fix: four security->steward return tasks sat
- * unactioned for over a week. `review` means "gate this leg", and `manual-then-auto` is
- * the spelling of that which preserves the rest of the chain.
- *
- * An explicit `auto` Start still wins: the operator has said run the whole thing
- * unattended, and a `manual-then-auto` task's children were going to be `auto` regardless.
+ * TWIN: task-dispatcher's `child_workflow_mode()` (`src/task_dispatcher/cli.py`). The two
+ * must agree: a plugin Start hands the session the same `FORGE_WORKFLOW_MODE` (and a
+ * run-as launcher the same `--workflow-mode`) as a dispatcher launch of the same task.
+ * `manual-then-auto` gates only its own leg, and the operator pressing Start is that gate,
+ * so everything downstream gets `auto` (vikunja#533). Everything else propagates verbatim.
  */
-export function toWorkflowMode(mode: StartMode, queuedMode?: string): WorkflowMode {
-  if (mode === 'auto') return 'auto';
-  return queuedMode === 'manual-then-auto' ? 'manual-then-auto' : 'semi-auto';
+export function childWorkflowMode(parentMode: WorkflowMode): WorkflowMode {
+  return parentMode === 'manual-then-auto' ? 'auto' : parentMode;
 }
+
+/**
+ * The workflow mode a Start hands its session: `childWorkflowMode` of the task's own mode.
+ *
+ * `queuedMode` is the mode the task was SUBMITTED with, read from the queue record. Absent
+ * or unrecognised means `semi-auto`, the dispatcher's default for a record with no mode.
+ * An unrecognised value is never passed through: it would reach a launcher's argv, and
+ * run-steward.sh rejects it by name.
+ *
+ * Pressing Start does not upgrade the task's children to `auto` (Ted, 2026-12-27). Until
+ * v0.15.0 an Auto Start passed `auto` here whatever the task said, so a `semi-auto` task
+ * started from the plugin had its children submitted as `auto`, which the dispatcher then
+ * launches unattended. The dispatcher has never done that, and a Start now matches it.
+ */
+export function toWorkflowMode(_mode: StartMode, queuedMode?: string): WorkflowMode {
+  return childWorkflowMode(isWorkflowMode(queuedMode) ? queuedMode : 'semi-auto');
+}
+
+// startPrompt lives in start-prompt.ts: the UI bundle needs it, and this module imports fs.
+export { startPrompt } from './start-prompt.ts';
 
 // ── argv construction ────────────────────────────────────────────────────────
 
 export interface LaunchArgv {
   argv: string[];
-  /** Surfaced to the operator when the requested mode could not be honoured literally. */
-  note?: string;
 }
 
 /**
- * Build the spawn argv for an agent, mirroring task-dispatcher.py's launch path.
+ * Build the spawn argv for an agent, mirroring task-dispatcher's launch path.
  *
  * A run-as agent goes through its launcher, never through `claude` directly. Spawning
  * `claude` as the plugin's own user for such an agent is the failure this replaces: it
  * bypasses the launcher's identity guard, producing a session that appears as that
  * agent in every log while holding none of its credentials (vikunja#404, #523).
+ *
+ * A directly-launched agent gets the dispatcher's argv exactly:
+ * `claude -p --dangerously-skip-permissions <prompt>`. `npm run gate:argv` reads that
+ * literal from task-dispatcher's `main` and fails if this one differs. It used to be
+ * `--permission-mode default`, under which every tool call waits for an approval a
+ * headless `-p` session can never get (#588), so the session stalled on its first call.
+ * The session gets no more reach than a dispatcher launch of the same task. The
+ * `permissions.deny` rules in the managed settings apply under bypass mode; PreToolUse
+ * hooks there run too, but block only if they enforce rather than log, so don't count a
+ * hook as a bound without checking its mode (KB HA-07).
  */
 export function buildLaunchArgv(
   entry: AgentLaunch,
@@ -267,29 +297,17 @@ export function buildLaunchArgv(
     // would mean the grant is gone — fail immediately rather than hang on a tty
     // that does not exist.
     // --: everything after is the prompt, not a flag.
+    // run-steward.sh sets --dangerously-skip-permissions itself, so this argv does not.
     const argv = [
       'sudo', '-n', '-u', entry.runAsUser,
       entry.launcher,
       '--workflow-mode', toWorkflowMode(mode, queuedMode),
       '--', prompt,
     ];
-    // run-steward.sh sets --dangerously-skip-permissions itself and accepts no
-    // permission-mode, so `review` cannot be enforced by the CLI for a run-as agent
-    // the way it is for one launched directly. The review prompt still instructs the
-    // agent to stop and wait, but that is a prompt-level control, not a tool gate.
-    // Say so rather than implying a guarantee that is not there.
-    let note = mode === 'review'
-      ? 'review is prompt-enforced for this agent — its launcher does not accept a permission mode'
-      : undefined;
-    if (mode === 'review' && queuedMode === 'manual-then-auto') {
-      note = (note ? note + '. ' : '')
-        + 'queued manual-then-auto — this leg is gated, everything it spawns runs auto';
-    }
-    return { argv, note };
+    return { argv };
   }
 
-  const permissionMode = mode === 'review' ? 'plan' : 'default';
-  return { argv: [claudeBin, '-p', prompt, '--permission-mode', permissionMode] };
+  return { argv: [claudeBin, '-p', '--dangerously-skip-permissions', prompt] };
 }
 
 /**

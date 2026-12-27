@@ -56,6 +56,15 @@ jobs:
       - name: Launch policy parity with task-dispatcher main
         run: npm run gate:corpus
 
+      # Its own step: a red here means "make buildLaunchArgv match the dispatcher's
+      # direct-run argv", which is a different instruction from the corpus gate's even
+      # though both read task-dispatcher. Both Start buttons shipped broken for months
+      # because nothing compared this argv with the one that works (#1018, #588).
+      #
+      # Do NOT set TASK_DISPATCHER_REF here — it defaults to `main`.
+      - name: Launch argv parity with task-dispatcher main
+        run: npm run gate:argv
+
       # Production dependencies only. The dev tree carries advisories that do not
       # apply to a plugin bundled at build time and never served by a dev server.
       - name: Audit production dependencies
