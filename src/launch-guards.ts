@@ -60,6 +60,32 @@ export function scrubChildEnv<T extends Record<string, string | undefined>>(env:
   return env;
 }
 
+/**
+ * The env a Start spawns with: a COPY of the checked env plus the run identity and the
+ * workflow mode, the three variables the dispatcher sets for a direct launch.
+ *
+ * A copy, because for a run-as agent `checked` is `process.env` itself (see
+ * preLaunchEnv), and deleting from it would change the plugin's own environment.
+ *
+ * `FORGE_LAUNCH_KIND` is removed, as the dispatcher pops it. A session reads it as "the
+ * dispatcher started me unattended for this task" and acts without Ted on that basis
+ * (shared-build-review Step 0). A plugin Start is Ted's choice, so a value inherited from
+ * the CloudCLI process env must never reach the session.
+ */
+export function startEnv(
+  checked: NodeJS.ProcessEnv,
+  ids: { workflowMode: string; runId: string; taskId: string },
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...checked,
+    FORGE_WORKFLOW_MODE: ids.workflowMode,
+    FORGE_RUN_ID: ids.runId,
+    FORGE_TASK_ID: ids.taskId,
+  };
+  delete env.FORGE_LAUNCH_KIND;
+  return env;
+}
+
 /** Where each agent's server-side environment file lives. */
 const AGENT_ENV_ROOT = '/opt/appdata/agents';
 

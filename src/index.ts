@@ -6,6 +6,7 @@ import { renderHeadlessRuns } from './panels/headless-runs.ts';
 import { renderDeadLetters } from './panels/dead-letters.ts';
 import { createWsClient, WsClient } from './panels/ws-client.ts';
 import { Latest, coveredByRefresh } from './refresh-rules.ts';
+import { startPrompt } from './start-prompt.ts';
 
 // ── State ──────────────────────────────────────────────────────────────
 
@@ -174,15 +175,52 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     loadRunDetail(id);
   }
 
-  async function handleCopyCommand(text: string): Promise<void> {
+  async function handleCopyCommand(text: string, copied = 'Command copied'): Promise<void> {
     try {
+      // navigator.clipboard is undefined outside a secure context, which throws here too.
       await navigator.clipboard.writeText(text);
-      showToast('Command copied');
+      showToast(copied);
     } catch {
-      // Clipboard access can be refused (insecure context, permissions). Say so rather
-      // than reporting a copy that did not happen.
-      showToast('Copy failed — select the text manually');
+      // Clipboard access can be refused (insecure context, permissions). Never report a
+      // copy that did not happen: put the text in front of the operator, selected, so a
+      // Ctrl+C finishes the job.
+      showCopyFallback(text);
     }
+  }
+
+  /** Copy start prompt: the interactive Start. Paste it into a chat with the agent. */
+  async function handleCopyPrompt(taskId: string): Promise<void> {
+    await handleCopyCommand(startPrompt(taskId), 'Start prompt copied — paste it into a chat with the agent');
+  }
+
+  /** A read-only, pre-selected text field over the panel, for when the clipboard refuses. */
+  function showCopyFallback(text: string): void {
+    const c = themeColors(api.context.theme === 'dark');
+    const box = document.createElement('div');
+    Object.assign(box.style, {
+      position: 'fixed', bottom: '20px', right: '20px', width: 'min(520px, calc(100vw - 40px))',
+      background: c.surface, color: c.text, border: `1px solid ${c.warn}`, borderRadius: '4px',
+      padding: '10px 12px', fontSize: '12px', fontFamily: MONO, zIndex: '9999',
+      boxSizing: 'border-box',
+    });
+    const label = document.createElement('div');
+    label.style.cssText = `color:${c.warn};margin-bottom:6px;`;
+    label.textContent = 'Copy failed — the text is selected below; press Ctrl+C (Cmd+C)';
+    const field = document.createElement('textarea');
+    field.readOnly = true;
+    field.value = text;
+    field.rows = 4;
+    field.style.cssText = `width:100%;box-sizing:border-box;background:${c.bg};color:${c.text};`
+      + `border:1px solid ${c.border};border-radius:3px;font-family:${MONO};font-size:11px;resize:vertical;`;
+    const close = document.createElement('button');
+    close.textContent = 'Close';
+    close.style.cssText = `margin-top:6px;background:transparent;color:${c.muted};border:1px solid ${c.border};`
+      + `border-radius:3px;padding:2px 8px;font-size:11px;font-family:${MONO};cursor:pointer;`;
+    close.addEventListener('click', () => box.remove());
+    box.append(label, field, close);
+    document.body.appendChild(box);
+    field.focus();
+    field.select();
   }
 
   // Same rule as listLoads, for the detail view. A detail read also loses to a change of
@@ -249,18 +287,23 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     await mutateThenRefresh(taskId, () => api.rpc('POST', `tasks/${taskId}/approve`), null);
   }
 
-  async function handleStart(taskId: string, mode: 'review' | 'auto'): Promise<void> {
+  async function handleStart(taskId: string, agent: string): Promise<void> {
     // Guarded like a mutation: a double click here would launch two sessions.
     if (pendingActions.has(taskId)) return;
+    // The operator-side control on an unattended launch. The session runs with permission
+    // checks bypassed, exactly as a dispatcher launch does; the managed-settings hooks and
+    // deny list still bound it. Name the agent so the click is a decision about who runs.
+    if (!confirm(
+      `Start a headless session for ${agent || 'this task\'s agent'}?\n\n`
+      + 'It runs in the background, unattended, with permission checks bypassed, exactly as '
+      + 'a dispatcher launch does. Nobody is there to answer its questions.\n\n'
+      + 'To work the task in a chat you can watch, use Copy start prompt instead.',
+    )) return;
     pendingActions.add(taskId);
     try {
-      const res = await api.rpc('POST', `tasks/${taskId}/start`, { mode }) as { note?: string };
+      await api.rpc('POST', `tasks/${taskId}/start`, { mode: 'auto' });
       state.error = null;
-      // Brief feedback. `note` carries a caveat the backend could not honour silently —
-      // e.g. review is prompt-enforced only for a run-as agent, whose launcher accepts
-      // no permission mode. Showing "launched (review mode)" alone would imply a tool
-      // gate that is not there.
-      showToast(res?.note ? `Session launched — ${res.note}` : `Session launched (${mode} mode)`);
+      showToast(`Headless session launched for ${agent || 'the task\'s agent'}`);
     } catch (err) {
       state.error = (err as Error).message;
       render(api.context);
@@ -396,6 +439,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
         },
         onApprove: handleApprove,
         onStart: handleStart,
+        onCopyPrompt: handleCopyPrompt,
         onCancel: handleCancel,
         onPark: handlePark,
         onUnpark: handleUnpark,
@@ -423,6 +467,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
         },
         onApprove: handleApprove,
         onStart: handleStart,
+        onCopyPrompt: handleCopyPrompt,
         onCancel: handleCancel,
         onPark: handlePark,
         onUnpark: handleUnpark,

@@ -23,7 +23,7 @@ import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
 import type { DeadLetter, HeadlessRun, HeadlessRunDetail } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
-import { preLaunchEnv, launchRefusal } from './launch-guards.ts';
+import { preLaunchEnv, launchRefusal, startEnv } from './launch-guards.ts';
 import {
   loadRunRecord,
   outcomeLabel,
@@ -48,6 +48,8 @@ import {
   launchLogName,
   runRecordFileName,
   toStartMode,
+  toWorkflowMode,
+  startPrompt,
   START_MODES,
   lookupAgent,
   LaunchPolicyError,
@@ -390,7 +392,7 @@ async function recordStartInQueue(
   const { status, data } = await mutate(taskId, 'status', {
     status: current,
     allow_override: true,
-    note: `Session launched from CloudCLI in ${mode} mode`,
+    note: `Headless session launched from CloudCLI (${mode}, dispatcher argv)`,
   });
   if (status !== 200) {
     console.error(
@@ -409,7 +411,7 @@ function launchSession(
   targetAgent: string,
   mode: StartMode,
   queuedMode?: string,
-): { ok: boolean; error?: string; note?: string } {
+): { ok: boolean; error?: string } {
   if (!VALID_ID.test(taskId)) return { ok: false, error: `Invalid task id: ${taskId}` };
 
   if (!LAUNCH_POLICY.policy) {
@@ -444,11 +446,8 @@ function launchSession(
     claudeBin = resolved;
   }
 
-  const prompt = mode === 'review'
-    ? `You have a pending task (id=${taskId}). Read it from task-queue-mcp via get_task. Present a summary of the work entailed. Do NOT begin execution — wait for operator approval.`
-    : `You have a pending task (id=${taskId}). Read it from task-queue-mcp via get_task. Claim it (update status to in-progress), then execute the task.`;
-
-  const { argv, note } = buildLaunchArgv(entry, mode, prompt, claudeBin, queuedMode);
+  const prompt = startPrompt(taskId);
+  const { argv } = buildLaunchArgv(entry, mode, prompt, claudeBin, queuedMode);
 
   // Refuse a session that cannot possibly authenticate, and say which credential is
   // missing — the same two guards task-dispatcher applies, ported in Phase 5.6. Without
@@ -486,11 +485,17 @@ function launchSession(
       stdio: ['ignore', logFd, logFd],
       detached: true,
       // The run identity, so a Langfuse trace can be joined back to the task that paid
-      // for it. Same two names the dispatcher uses; a run-as agent gets them from its
-      // launcher's flags instead, because sudo scrubs the environment.
+      // for it, and the workflow mode the session's own submit_task calls inherit
+      // (dispatcher propagation site 1). Same names and values the dispatcher sets; a
+      // run-as agent gets them from its launcher's flags instead, because sudo scrubs
+      // the environment. startEnv drops FORGE_LAUNCH_KIND: see its comment.
       // guard.env, not process.env: the environment that was CHECKED must be the one
       // that is used, or the guard is checking a different process than it protects.
-      env: { ...guard.env, FORGE_RUN_ID: runId, FORGE_TASK_ID: taskId },
+      env: startEnv(guard.env, {
+        workflowMode: toWorkflowMode(mode, queuedMode),
+        runId,
+        taskId,
+      }),
     });
 
     child.on('error', (err) => {
@@ -533,7 +538,7 @@ function launchSession(
     });
 
     child.unref();
-    return note ? { ok: true, note } : { ok: true };
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: `spawn failed: ${(err as Error).message}` };
   } finally {
@@ -889,8 +894,9 @@ const server = http.createServer(async (req, res) => {
       // Validated, not type-asserted. `as {mode: StartMode}` is a compile-time claim and
       // no runtime check, and this value now reaches a task's persisted history note via
       // recordStartInQueue. An unparseable body is refused here too rather than falling
-      // through to the `review` default — the mutation routes below already do this, and
-      // a Start is the one route where guessing has a visible consequence.
+      // through to the default — the mutation routes below already do this, and a Start
+      // is the one route where guessing has a visible consequence. A body naming the
+      // removed `review` mode is refused by toStartMode, never run as `auto`.
       let mode: StartMode | null;
       try {
         mode = toStartMode((body ? JSON.parse(body) : {})?.mode);

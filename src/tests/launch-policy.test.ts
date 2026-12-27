@@ -11,6 +11,9 @@ import {
   buildLaunchArgv,
   launchLogName,
   toWorkflowMode,
+  toStartMode,
+  childWorkflowMode,
+  startPrompt,
   LaunchPolicyError,
   lookupAgent,
   type AgentLaunch,
@@ -148,7 +151,7 @@ test('a run-as agent produces a sudo argv through its launcher, never a claude a
   assert.deepEqual(argv, [
     'sudo', '-n', '-u', 'agent-steward',
     '/usr/local/sbin/forge/run-steward.sh',
-    '--workflow-mode', 'auto',
+    '--workflow-mode', 'semi-auto',
     '--', 'do the thing',
   ]);
   // The regression guard: the claude binary must not appear anywhere in a run-as argv.
@@ -168,44 +171,65 @@ test('the prompt sits after -- so a prompt cannot be read as a launcher flag', (
   assert.deepEqual(argv.slice(sep + 1), ['--workflow-mode auto']);
 });
 
-test('a normal agent produces a claude argv with the permission mode', () => {
+test('a direct-run agent gets the dispatcher argv: -p --dangerously-skip-permissions <prompt>', () => {
   const dev: AgentLaunch = { projectDir: `${PROJECTS}/developer`, runAsUser: null, launcher: null };
-  assert.deepEqual(
-    buildLaunchArgv(dev, 'auto', 'go', '/usr/bin/claude').argv,
-    ['/usr/bin/claude', '-p', 'go', '--permission-mode', 'default'],
-  );
-  assert.deepEqual(
-    buildLaunchArgv(dev, 'review', 'go', '/usr/bin/claude').argv,
-    ['/usr/bin/claude', '-p', 'go', '--permission-mode', 'plan'],
-  );
-  assert.equal(buildLaunchArgv(dev, 'review', 'go', '/usr/bin/claude').note, undefined);
+  const { argv } = buildLaunchArgv(dev, 'auto', 'go', '/usr/bin/claude');
+  assert.deepEqual(argv, ['/usr/bin/claude', '-p', '--dangerously-skip-permissions', 'go']);
+  // The two argvs that shipped broken (#588, #1018). Under either, a headless session's
+  // first MCP call is refused.
+  assert.ok(!argv.includes('--permission-mode'), 'no permission mode: it is what broke Start');
 });
 
-test('review on a run-as agent maps to semi-auto and says it is prompt-enforced', () => {
+test('a run-as argv carries no permission flag: its launcher sets bypass itself', () => {
   const steward: AgentLaunch = {
     projectDir: `${PROJECTS}/steward`,
     runAsUser: 'agent-steward',
     launcher: '/usr/local/sbin/forge/run-steward.sh',
   };
-  const { argv, note } = buildLaunchArgv(steward, 'review', 'go', '/usr/bin/claude');
+  const { argv } = buildLaunchArgv(steward, 'auto', 'go', '/usr/bin/claude', 'semi-auto');
   assert.deepEqual(argv.slice(-4), ['--workflow-mode', 'semi-auto', '--', 'go']);
-  // run-steward.sh sets --dangerously-skip-permissions itself, so `plan` is not
-  // reachable for this agent. The operator must be told, not reassured.
-  assert.ok(note && /prompt-enforced/.test(note), 'a caveat must be returned for review');
-  assert.ok(!argv.includes('--permission-mode'), 'the launcher accepts no permission mode');
+  assert.ok(!argv.some(a => a.startsWith('--permission') || a.startsWith('--dangerously')));
 });
 
 // ── mode vocabulary ─────────────────────────────────────────────────────────
 
-test('the Start vocabulary maps onto the queue vocabulary, never passing review through', () => {
-  assert.equal(toWorkflowMode('review'), 'semi-auto');
-  assert.equal(toWorkflowMode('auto'), 'auto');
-  // `review` is not a value task-queue-mcp or run-steward.sh accepts. Passing it
-  // through would be rejected by name at the launcher.
-  const VALID = new Set(['semi-auto', 'auto', 'manual-then-auto']);
-  for (const m of ['review', 'auto'] as const) {
-    assert.ok(VALID.has(toWorkflowMode(m)), `${m} must map into the queue vocabulary`);
+test('toStartMode: absent is auto, the only mode; review and junk are refused', () => {
+  assert.equal(toStartMode(undefined), 'auto');
+  assert.equal(toStartMode(null), 'auto');
+  assert.equal(toStartMode('auto'), 'auto');
+  // An old client asking for review must be told it is gone, never run unattended.
+  assert.equal(toStartMode('review'), null);
+  for (const junk of ['', 'AUTO', 'plan', 'default', 1, {}, ['auto']]) {
+    assert.equal(toStartMode(junk), null, `${JSON.stringify(junk)} must be refused`);
   }
+});
+
+test('the workflow mode a Start hands on matches the dispatcher for every queue mode', () => {
+  // Twin of task-dispatcher child_workflow_mode(): manual-then-auto -> auto, the rest
+  // verbatim. A Start does not upgrade a semi-auto task's children to auto.
+  assert.equal(toWorkflowMode('auto', 'semi-auto'), 'semi-auto');
+  assert.equal(toWorkflowMode('auto', 'auto'), 'auto');
+  assert.equal(toWorkflowMode('auto', 'manual-then-auto'), 'auto');
+  // No recorded mode is the dispatcher's default, semi-auto.
+  assert.equal(toWorkflowMode('auto', undefined), 'semi-auto');
+  // Never passed through to a launcher argv: run-steward.sh rejects it by name.
+  assert.equal(toWorkflowMode('auto', 'review'), 'semi-auto');
+  assert.equal(toWorkflowMode('auto', 'auto; rm -rf /'), 'semi-auto');
+});
+
+test('childWorkflowMode downgrades only manual-then-auto', () => {
+  assert.equal(childWorkflowMode('manual-then-auto'), 'auto');
+  assert.equal(childWorkflowMode('semi-auto'), 'semi-auto');
+  assert.equal(childWorkflowMode('auto'), 'auto');
+});
+
+test('startPrompt is the auto prompt with the task id and nothing else from the task', () => {
+  const id = 'b0845e52-f93c-4685-b599-53b558b18e1f';
+  assert.equal(
+    startPrompt(id),
+    `You have a pending task (id=${id}). Read it from task-queue-mcp via get_task. `
+      + 'Claim it (update status to in-progress), then execute the task.',
+  );
 });
 
 // ── log naming ──────────────────────────────────────────────────────────────
@@ -221,7 +245,7 @@ test('launch log names match the dispatcher: <agent>-<task8>.log', () => {
 
 // ── path resolution ─────────────────────────────────────────────────────────
 
-test('policyPath defaults beside the dispatcher and honours the env override', () => {
+test('policyPath defaults to ~/scripts/agent-launch.yml and honours the env override', () => {
   assert.equal(policyPath({} as NodeJS.ProcessEnv, HOME), `${HOME}/scripts/agent-launch.yml`);
   assert.equal(
     policyPath({ AGENT_LAUNCH_POLICY: '/tmp/other.yml' } as NodeJS.ProcessEnv, HOME),

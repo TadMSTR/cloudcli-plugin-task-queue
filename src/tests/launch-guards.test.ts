@@ -10,6 +10,7 @@ import {
   anthropicCredsUsable,
   preLaunchEnv,
   scrubChildEnv,
+  startEnv,
 } from '../launch-guards.ts';
 
 /**
@@ -325,4 +326,24 @@ test('Start allows live, unfinished work', () => {
   }
   // A record with no location predates queue_location and was read from the live queue.
   assert.equal(launchRefusal({ status: 'approved' }), null);
+});
+
+// ── startEnv ────────────────────────────────────────────────────────────────
+
+test('startEnv sets the three dispatcher variables on a copy', () => {
+  const checked = { PATH: '/bin', FORGE_WORKFLOW_MODE: 'auto' };
+  const env = startEnv(checked, { workflowMode: 'semi-auto', runId: 'r1', taskId: 't1' });
+  assert.equal(env.FORGE_WORKFLOW_MODE, 'semi-auto', 'an inherited mode is overwritten');
+  assert.equal(env.FORGE_RUN_ID, 'r1');
+  assert.equal(env.FORGE_TASK_ID, 't1');
+  assert.equal(env.PATH, '/bin');
+  assert.equal(checked.FORGE_WORKFLOW_MODE, 'auto', 'the checked env is not mutated');
+});
+
+test('startEnv drops an inherited FORGE_LAUNCH_KIND without touching its input', () => {
+  // For a run-as agent the checked env IS process.env, so it must not be mutated.
+  const checked: NodeJS.ProcessEnv = { FORGE_LAUNCH_KIND: 'return' };
+  const env = startEnv(checked, { workflowMode: 'auto', runId: 'r', taskId: 't' });
+  assert.ok(!('FORGE_LAUNCH_KIND' in env));
+  assert.equal(checked.FORGE_LAUNCH_KIND, 'return');
 });

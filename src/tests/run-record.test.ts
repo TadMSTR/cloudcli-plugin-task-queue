@@ -412,13 +412,16 @@ test('loadRunRecord takes a full task id or an 8-char prefix', () => {
 
 import { toStartMode, START_MODES } from '../launch-policy.ts';
 
-test('an absent mode keeps the review default', () => {
-  // The safe leg: read the task and wait. Long-standing behaviour, not a new guess.
-  assert.equal(toStartMode(undefined), 'review');
-  assert.equal(toStartMode(null), 'review');
+test('an absent mode is auto, the only mode since review was removed', () => {
+  assert.equal(toStartMode(undefined), 'auto');
+  assert.equal(toStartMode(null), 'auto');
 });
 
-test('both real modes survive', () => {
+test('the removed review mode is refused, never run as auto', () => {
+  assert.equal(toStartMode('review'), null);
+});
+
+test('every real mode survives', () => {
   for (const m of START_MODES) assert.equal(toStartMode(m), m);
 });
 

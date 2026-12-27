@@ -27,7 +27,10 @@ interface TaskListOptions {
   colors: ThemeColors;
   onSelect: (taskId: string) => void;
   onApprove: (taskId: string) => void;
-  onStart: (taskId: string, mode: 'review' | 'auto') => void;
+  /** Headless Start. index.ts confirms first, naming the agent. */
+  onStart: (taskId: string, agent: string) => void;
+  /** Copy the Start prompt, to paste into a chat the operator is watching. */
+  onCopyPrompt: (taskId: string) => void;
   onCancel: (taskId: string) => void;
   onPark: (taskId: string) => void;
   onUnpark: (taskId: string) => void;
@@ -70,7 +73,7 @@ function groupByAgent(tasks: Task[]): Map<string, Task[]> {
 }
 
 export function renderTaskList(container: HTMLElement, opts: TaskListOptions): void {
-  const { tasks, colors: c, filters, onFilterChange, onSelect, onApprove, onStart, onCancel, onPark, onUnpark } = opts;
+  const { tasks, colors: c, filters, onFilterChange, onSelect, onApprove, onStart, onCopyPrompt, onCancel, onPark, onUnpark } = opts;
 
   // Collect unique values for filters
   const agents = [...new Set(tasks.map(t => t.target_agent))].sort();
@@ -215,11 +218,12 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
       const actions = document.createElement('span');
       actions.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
 
+      // One Start since v0.15.0: headless, with the dispatcher's argv. Copy start prompt is
+      // the interactive path: a plugin cannot open a CloudCLI chat, so it hands over the
+      // prompt to paste into one.
       if (task.status === 'approved') {
-        const reviewBtn = makeButton('Review', c.accent, c, () => onStart(task.id, 'review'));
-        const autoBtn = makeButton('Auto', c.warn, c, () => onStart(task.id, 'auto'));
-        actions.appendChild(reviewBtn);
-        actions.appendChild(autoBtn);
+        actions.appendChild(makeButton('Copy start prompt', c.accent, c, () => onCopyPrompt(task.id)));
+        actions.appendChild(makeButton('Start (headless)', c.warn, c, () => onStart(task.id, task.target_agent)));
       }
 
       if (task.status === 'pending-approval' || task.status === 'submitted') {
