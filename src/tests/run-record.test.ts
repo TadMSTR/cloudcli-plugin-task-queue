@@ -508,3 +508,24 @@ test('parseRunRecord keeps pid_start_ticks', () => {
   assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 123 })?.pid_start_ticks, 123);
   assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 'x' })?.pid_start_ticks, null);
 });
+
+// FW-27: the Start route reads this on the server's only thread. A FIFO must not block it,
+// and an oversized file is not a record.
+import { execFileSync } from 'node:child_process';
+import { RUN_RECORD_MAX_BYTES } from '../run-record.ts';
+
+test('runRecordState: a FIFO at the record name is unreadable, without blocking', () => {
+  const dir = fs.realpathSync(tmpdir());
+  execFileSync('mkfifo', [path.join(dir, runRecordFileName('developer', TASK))]);
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /not a regular file/);
+});
+
+test('runRecordState: a file larger than a run record is unreadable', () => {
+  const dir = fs.realpathSync(tmpdir());
+  fs.writeFileSync(path.join(dir, runRecordFileName('developer', TASK)), ' '.repeat(RUN_RECORD_MAX_BYTES + 1));
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /larger than a run record/);
+});

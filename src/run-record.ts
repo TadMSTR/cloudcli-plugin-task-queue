@@ -197,6 +197,9 @@ export function loadRunRecord(
  *     fails closed on it (see server.ts).
  *   - `record`: read through the same guard as loadRunRecord.
  */
+/** A run record is a few hundred bytes; anything past this is not one. */
+export const RUN_RECORD_MAX_BYTES = 64 * 1024;
+
 export type RunRecordState =
   | { kind: 'absent' }
   | { kind: 'unreadable'; path: string; reason: string }
@@ -218,9 +221,35 @@ export function runRecordState(
   }
   const resolved = resolveAllowedPath(named, allowedPrefixes);
   if (!resolved) return { kind: 'unreadable', path: named, reason: 'refused by the path guard' };
+  // The Start route runs this on the server's only thread, so a FIFO here would hang every
+  // request and a device node would run its driver's open (FW-27). lstat first and refuse
+  // anything but a regular file of a sane size, open without following or blocking, and
+  // check the open fd is the file that was lstat'ed. Read at most the cap plus one byte.
+  let text: string;
+  try {
+    const pre = fs.lstatSync(resolved);
+    if (!pre.isFile()) return { kind: 'unreadable', path: named, reason: 'not a regular file' };
+    if (pre.size > RUN_RECORD_MAX_BYTES) return { kind: 'unreadable', path: named, reason: 'larger than a run record' };
+    const fd = fs.openSync(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.dev !== pre.dev || st.ino !== pre.ino) {
+        return { kind: 'unreadable', path: named, reason: 'changed while being opened' };
+      }
+      const buf = Buffer.alloc(RUN_RECORD_MAX_BYTES + 1);
+      let got = 0;
+      for (let n; got < buf.length && (n = fs.readSync(fd, buf, got, buf.length - got, null)) > 0;) got += n;
+      if (got > RUN_RECORD_MAX_BYTES) return { kind: 'unreadable', path: named, reason: 'larger than a run record' };
+      text = buf.subarray(0, got).toString('utf-8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return { kind: 'unreadable', path: named, reason: `read failed: ${(err as NodeJS.ErrnoException).code ?? 'unknown error'}` };
+  }
   let record: RunRecord | null;
   try {
-    record = parseRunRecord(JSON.parse(fs.readFileSync(resolved, 'utf-8')));
+    record = parseRunRecord(JSON.parse(text));
   } catch {
     // A fixed reason, not the error's message: JSON.parse quotes the file's text in it, and
     // the reason goes into the HTTP answer and the log.
