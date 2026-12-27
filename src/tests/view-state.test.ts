@@ -11,6 +11,7 @@ import {
   type ViewState,
   type ViewStorage,
 } from '../view-state.ts';
+import { MAX_SEEN_AGENTS } from '../agent-options.ts';
 
 const FULL: ViewState = {
   selectedTaskId: 'b0845e52-f93c-4685-b599-53b558b18e1f',
@@ -20,6 +21,7 @@ const FULL: ViewState = {
   page: 3,
   scroll: { list: 1234.5, detail: 80 },
   deadLettersExpanded: true,
+  seenAgents: ['developer', 'security', 'writer'],
 };
 
 function stored(over: Record<string, unknown>): string {
@@ -86,6 +88,30 @@ test('deadLettersExpanded is true only for a literal true', () => {
   for (const v of ['true', 1, {}]) {
     assert.equal(parseViewState(stored({ deadLettersExpanded: v })).deadLettersExpanded, false);
   }
+});
+
+test('seenAgents: a non-array is empty; bad entries are dropped; the rest of the view survives', () => {
+  for (const bad of [null, 'writer', 42, {}, { 0: 'writer' }, true]) {
+    const v = parseViewState(stored({ seenAgents: bad }));
+    assert.deepEqual(v.seenAgents, [], JSON.stringify(bad));
+    assert.deepEqual(v.filters, FULL.filters, 'other fields are kept');
+  }
+  const mixed = parseViewState(stored({
+    seenAgents: ['writer', 42, null, {}, ['developer'], 'Writer!', '__proto__', '<img src=x>', 'x'.repeat(33), 'developer', 'writer'],
+  }));
+  assert.deepEqual(mixed.seenAgents, ['developer', 'writer']);
+});
+
+test('seenAgents is capped', () => {
+  const many = Array.from({ length: MAX_SEEN_AGENTS * 10 }, (_, i) => `agent${String(i).padStart(4, '0')}`);
+  const v = parseViewState(stored({ seenAgents: many }));
+  assert.equal(v.seenAgents.length, MAX_SEEN_AGENTS);
+  assert.deepEqual(v.seenAgents, many.slice(0, MAX_SEEN_AGENTS));
+});
+
+test('a 0.15.0 view (no seenAgents) parses its other fields, with seenAgents empty', () => {
+  const { seenAgents: _s, ...old } = JSON.parse(serialiseViewState(FULL));
+  assert.deepEqual(parseViewState(JSON.stringify(old)), { ...FULL, seenAgents: [] });
 });
 
 test('a broken store never throws: load gives the default, save gives up quietly', () => {

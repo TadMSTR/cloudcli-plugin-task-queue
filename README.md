@@ -221,6 +221,7 @@ The backend exposes a small HTTP API consumed by the UI via `api.rpc()`.
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Liveness check; returns `{status, uptime, version}` |
+| `GET` | `/agents` | The launch policy's agent names, `{agents: string[]}`, for the Agent filter; `[]` when the policy is unusable. Names only, read-only |
 | `GET` | `/tasks` | List tasks; query params `agent`, `status` (one or comma-separated), `type`, `limit` (1-1000) and `offset` (0 or more; a bad value is a 400). Returns `{tasks, count, truncated}`, plus `offsetUnsupported: true` when the queue's API predates `offset` and the rows are page 1 |
 | `GET` | `/tasks/:id` | Task detail plus context-ref previews |
 | `POST` | `/tasks/:id/start` | Launch a headless session; body `{mode?: "auto"}` (`review` is refused since v0.15.0). Spawns locally, writes a run record, and records the launch in the task's history |

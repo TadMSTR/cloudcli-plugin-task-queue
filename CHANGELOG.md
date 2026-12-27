@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.1] - 2026-12-27
+
+Build `task-queue-plugin-agent-filter-2026-12`, #1889 (id 1972). One fix, and one new
+read-only route.
+
+### Fixed
+
+- **Picking an agent no longer shrinks the Agent dropdown.** Since 0.15.0 the agent filter
+  is applied by the API, but the dropdown was still built from the loaded rows, so with an
+  agent picked it offered only `all` and that agent. The options are now the union of the
+  launch roster, every agent an earlier load showed, the loaded rows and the selected agent
+  (`agentOptions()` in `src/agent-options.ts`). Names that aren't agent names are dropped.
+
+### Added
+
+- **`GET /agents`**: the launch policy's agent names, `{agents: string[]}`, or `[]` when the
+  policy is unusable. Names only; no other policy field leaves the backend. The tab reads it
+  once per mount, and a failed read shows no error: the dropdown falls back to the other
+  sources. This covers a tab opened with an agent filter restored from `sessionStorage`,
+  where no unfiltered load has happened yet.
+- **`seenAgents` in the kept view**: the agents loads have shown, validated on the way in
+  like the agent filter and capped at 64. No version bump: a 0.15.0 view still parses, with
+  the list empty.
+
 ## [0.15.0] - 2026-12-27
 
 Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,

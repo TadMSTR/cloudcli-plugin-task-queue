@@ -19,6 +19,7 @@ import {
   serverFilters,
 } from './paging.ts';
 import { loadViewState, saveViewState, sessionStore, type ViewState } from './view-state.ts';
+import { parseRoster, rememberAgents } from './agent-options.ts';
 
 // ── State ──────────────────────────────────────────────────────────────
 
@@ -60,6 +61,10 @@ interface AppState {
   deadLettersExpanded: boolean;
   /** The scroll container's offset per view, kept across tab switches (view-state.ts). */
   scroll: { list: number; detail: number };
+  /** Agent names from the launch policy, read once per mount. [] until then, or on failure. */
+  roster: string[];
+  /** Every agent a load has shown, kept in the saved view (agent-options.ts). */
+  seenAgents: string[];
 }
 
 type View = 'list' | 'detail';
@@ -97,6 +102,8 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     deadLettersTruncated: false,
     deadLettersExpanded: saved.deadLettersExpanded,
     scroll: { ...saved.scroll },
+    roster: [],
+    seenAgents: saved.seenAgents,
   };
 
   function viewState(): ViewState {
@@ -108,6 +115,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       page: state.page,
       scroll: state.scroll,
       deadLettersExpanded: state.deadLettersExpanded,
+      seenAgents: state.seenAgents,
     };
   }
 
@@ -216,6 +224,10 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       state.pageTasks = paged.value.tasks ?? [];
       state.pageTotal = paged.value.count ?? state.pageTasks.length;
       state.offsetUnsupported = paged.value.offsetUnsupported === true;
+      state.seenAgents = rememberAgents(
+        state.seenAgents,
+        [...state.openTasks, ...state.pageTasks].map(t => t.target_agent),
+      );
       state.error = null;
       lastGoodLoadStartedAt = Math.max(lastGoodLoadStartedAt, startedAt);
       if (state.offsetUnsupported) {
@@ -250,6 +262,25 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     }
     state.loading = false;
     render(api.context);
+  }
+
+  /**
+   * The launch roster, once per mount: the backend loads the policy once at start, so it
+   * can't change without a cloudcli restart. A failed read leaves it empty, with no error
+   * shown; the dropdown falls back to the seen and loaded agents.
+   */
+  async function loadRoster(): Promise<void> {
+    let roster: string[];
+    try {
+      roster = parseRoster(await api.rpc('GET', 'agents'));
+    } catch {
+      return;
+    }
+    if (disposed) return;
+    state.roster = roster;
+    // Only the list shows the dropdown. A detail view is left alone: a rebuild there would
+    // drop anything the operator is typing.
+    if (!state.loading && currentView() === 'list') render(api.context);
   }
 
   /** `restoring`: a run from the saved view. One that is gone closes quietly. */
@@ -648,6 +679,8 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
           loadTasks();
         },
         filters: state.filters,
+        roster: state.roster,
+        seenAgents: state.seenAgents,
         onFilterChange: (f) => {
           const requery = JSON.stringify(serverFilters(f)) !== JSON.stringify(serverFilters(state.filters));
           state.filters = f;
@@ -783,6 +816,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // ── Initial load ──────────────────────────────────────────────────
 
   loadTasks();
+  loadRoster();
   // Re-open what was open when CloudCLI last unmounted the tab, through the normal read
   // path. Whatever no longer exists closes quietly (see loadTaskDetail).
   if (saved.selectedTaskId) {

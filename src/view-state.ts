@@ -24,14 +24,13 @@
 
 import { VALID_STATUSES, VALID_TASK_TYPES, VALID_WORKFLOW_MODES } from './vocabulary.ts';
 import type { TaskFilters } from './panels/task-list.ts';
+import { MAX_SEEN_AGENTS, isAgentName, rememberAgents } from './agent-options.ts';
 
 export const VIEW_STATE_KEY = 'cloudcli-plugin-task-queue:view:v1';
 const VERSION = 1;
 
 /** The task and run id shape the backend routes accept (server.ts VALID_ID). */
 const VALID_ID = /^[a-zA-Z0-9_-]{1,128}$/;
-/** An agent name as the launch policy accepts one (launch-policy.ts AGENT_NAME_RE). */
-const AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 /** Far beyond any real page or scroll offset; a bound, so a stored value cannot be absurd. */
 const MAX_PAGE = 100_000;
 const MAX_SCROLL = 10_000_000;
@@ -46,6 +45,12 @@ export interface ViewState {
   /** Scroll offset of the tab's scroll container, per view. */
   scroll: { list: number; detail: number };
   deadLettersExpanded: boolean;
+  /**
+   * Every agent a load has shown, for the Agent dropdown (agent-options.ts). Added in
+   * 0.15.1 without a VERSION bump: the parser reads field by field, so a 0.15.0 view
+   * parses with this empty.
+   */
+  seenAgents: string[];
 }
 
 export function defaultViewState(): ViewState {
@@ -57,6 +62,7 @@ export function defaultViewState(): ViewState {
     page: 0,
     scroll: { list: 0, detail: 0 },
     deadLettersExpanded: false,
+    seenAgents: [],
   };
 }
 
@@ -69,7 +75,12 @@ function oneOf(v: unknown, allowed: readonly string[]): string {
 }
 
 function agent(v: unknown): string {
-  return typeof v === 'string' && AGENT_NAME.test(v) ? v : '';
+  return isAgentName(v) ? v : '';
+}
+
+/** An array of agent names; bad entries are dropped and the rest capped. Anything else is []. */
+function agents(v: unknown): string[] {
+  return Array.isArray(v) ? rememberAgents([], v.slice(0, MAX_SEEN_AGENTS * 4)) : [];
 }
 
 function count(v: unknown, max: number): number {
@@ -113,6 +124,7 @@ export function parseViewState(raw: string | null): ViewState {
   const s = (r.scroll !== null && typeof r.scroll === 'object' ? r.scroll : {}) as Record<string, unknown>;
   out.scroll = { list: offset(s.list), detail: offset(s.detail) };
   out.deadLettersExpanded = r.deadLettersExpanded === true;
+  out.seenAgents = agents(r.seenAgents);
   return out;
 }
 
@@ -126,6 +138,7 @@ export function serialiseViewState(state: ViewState): string {
     page: state.page,
     scroll: state.scroll,
     deadLettersExpanded: state.deadLettersExpanded,
+    seenAgents: state.seenAgents,
   });
 }
 

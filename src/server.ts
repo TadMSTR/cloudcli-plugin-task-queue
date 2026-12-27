@@ -24,6 +24,7 @@ import { readPage, queryInt } from './paging.ts';
 import type { DeadLetter, HeadlessRun, HeadlessRunDetail, Task } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
+import { rosterNames } from './agent-options.ts';
 import { preLaunchEnv, pidAlive, startEnv, startRefusal } from './launch-guards.ts';
 import {
   loadRunRecord,
@@ -855,6 +856,13 @@ const server = http.createServer(async (req, res) => {
         uptime: Math.floor((Date.now() - START_TIME) / 1000),
         version: VERSION,
       }));
+      return;
+    }
+
+    // The launch roster, for the Agent dropdown (agent-options.ts). Names only: no other
+    // policy field leaves the backend. [] when the policy is unusable; the tab still works.
+    if (pathname === '/agents' && req.method === 'GET') {
+      res.end(JSON.stringify({ agents: rosterNames(LAUNCH_POLICY.policy) }));
       return;
     }
 
