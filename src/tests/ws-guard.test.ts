@@ -208,6 +208,19 @@ test('server.ts answers 403 and returns when crossSiteRefusal refuses', () => {
   assert.match(block, /return;\s*\}$/);
 });
 
+test('server.ts answers 421 and returns on a bad Host; the upgrade answers 403 and destroys the socket', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const guard = 'if (!loopbackHost(req.headers.host, ownPort())) ';
+  const handler = src.indexOf(guard, src.indexOf('const server = http.createServer('));
+  const http = blockAt(src, handler + guard.length);
+  assert.match(http, /res\.statusCode = 421;/);
+  assert.match(http, /return;\s*\}$/);
+  const upgrade = src.indexOf(guard, src.indexOf("server.on('upgrade'"));
+  const ws = blockAt(src, upgrade + guard.length);
+  assert.match(ws, /403 Forbidden/);
+  assert.match(ws, /socket\.destroy\(\);\s*return;\s*\}$/);
+});
+
 test('the start route decides with startRefusal on the full id and answers 409 before launching', () => {
   const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
   const route = src.indexOf('const startMatch = pathname.match(');
