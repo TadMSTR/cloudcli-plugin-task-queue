@@ -237,6 +237,13 @@ The backend exposes a small HTTP API consumed by the UI via `api.rpc()`.
 
 Task, dead-letter and headless-run status reads are served from task-queue-mcp's read API. Every request to task-queue-mcp carries the plugin's `X-Task-Queue-Token`. A read the API refuses or cannot serve returns `502` with the API's error message.
 
+**Every request and upgrade must carry a loopback `Host` at this server's own port**
+(`127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`); anything else gets a `421` (or a
+`403` on upgrade) before any route runs. The routes have no auth of their own, and binding
+`127.0.0.1` does not stop a page in the operator's browser that rebinds its own hostname to
+`127.0.0.1` (DNS rebinding). That page's requests carry its hostname in `Host`. CloudCLI's
+proxy sends `127.0.0.1:<port>`. The rule is `loopbackHost` in `src/ws-guard.ts`.
+
 WebSocket upgrade is handled on the same port. Clients receive `{type: "connected", version}` on connect and `{type: "tasks", changed}` when task files change.
 
 The upgrade handler gates on the **peer address** first: the server binds `127.0.0.1` on an ephemeral port, so a non-loopback peer is refused outright. An `Origin` is then checked against the allowlist **only if one is present**. A loopback peer that sends no `Origin` is accepted, because that is what CloudCLI's own plugin WS proxy looks like — the `ws` client library sends no `Origin` unless one is passed, and that leg is already authenticated by CloudCLI before the proxy is invoked. A present-but-wrong `Origin` is still refused.
@@ -257,10 +264,12 @@ The prompt is: *You have a pending task (id=…). Read it from task-queue-mcp vi
 Claim it (update status to in-progress), then execute the task.* Only the id goes in, never
 the task's free text.
 
-**Permission checks are bypassed, as in every dispatcher launch.** What bounds the session
-is the managed settings: the workspace-policy and subagent-scope hooks and the
-`permissions.deny` list apply in bypass mode too. The confirm step is the operator-side
-control. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails
+**Permission checks are bypassed, as in every dispatcher launch.** A Start gives the session
+no more reach than a dispatcher launch of the same task. What still binds it is what binds
+that one: the `permissions.deny` rules in the host's managed settings, which apply in bypass
+mode, and any PreToolUse hooks configured there, which block only if they are set to enforce
+rather than log. Check your own host's settings before relying on either. The confirm step
+is the operator-side control. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails
 if this plugin's differs.
 
 The session's environment matches a dispatcher launch: the agent's `.env` layered over the

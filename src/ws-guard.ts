@@ -53,3 +53,25 @@ export function evaluateUpgrade(
   }
   return { allow: true };
 }
+
+/**
+ * True when an HTTP request's Host header names this server on a loopback name, at its
+ * own port. Every route and the WS upgrade check it first (KB NE-22).
+ *
+ * WHY. The server binds 127.0.0.1, and its routes have no auth of their own: CloudCLI's
+ * plugin proxy authenticates the operator and then calls this port. Loopback binding stops
+ * other hosts, not other origins in the operator's browser. A page that rebinds its own
+ * hostname to 127.0.0.1 is same-origin with this port and can read /tasks and POST
+ * /tasks/:id/start, which since v0.15.0 launches a session with permission checks
+ * bypassed. Its requests carry the page's hostname in Host, so refusing any Host but a
+ * loopback name ends that path.
+ *
+ * CloudCLI's proxy builds its request with `hostname: '127.0.0.1'` and forwards no client
+ * Host, so Node sends `127.0.0.1:<port>`; the `ws` client does the same for the upgrade.
+ * The port is required and must be this server's: a Host for another loopback port is
+ * not a request for this one.
+ */
+export function loopbackHost(host: string | undefined, port: number): boolean {
+  if (!host) return false;
+  return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(host.toLowerCase());
+}

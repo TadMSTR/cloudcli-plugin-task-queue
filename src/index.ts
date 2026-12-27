@@ -389,8 +389,8 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     // Guarded like a mutation: a double click here would launch two sessions.
     if (pendingActions.has(taskId)) return;
     // The operator-side control on an unattended launch. The session runs with permission
-    // checks bypassed, exactly as a dispatcher launch does; the managed-settings hooks and
-    // deny list still bound it. Name the agent so the click is a decision about who runs.
+    // checks bypassed, exactly as a dispatcher launch does (the managed settings' deny rules
+    // still apply). Name the agent so the click is a decision about who runs.
     if (!confirm(
       `Start a headless session for ${agent || 'this task\'s agent'}?\n\n`
       + 'It runs in the background, unattended, with permission checks bypassed, exactly as '

@@ -280,9 +280,10 @@ export interface LaunchArgv {
  * literal from task-dispatcher's `main` and fails if this one differs. It used to be
  * `--permission-mode default`, under which every tool call waits for an approval a
  * headless `-p` session can never get (#588), so the session stalled on its first call.
- * The workspace-policy and subagent-scope hooks and the `permissions.deny` list in the
- * managed settings still apply under bypass mode; they are what bound a dispatcher
- * session, and they bound this one the same way.
+ * The session gets no more reach than a dispatcher launch of the same task. The
+ * `permissions.deny` rules in the managed settings apply under bypass mode; PreToolUse
+ * hooks there run too, but block only if they enforce rather than log, so don't count a
+ * hook as a bound without checking its mode (KB HA-07).
  */
 export function buildLaunchArgv(
   entry: AgentLaunch,

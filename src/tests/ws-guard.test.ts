@@ -83,3 +83,47 @@ test('allowedOrigins includes CLOUDCLI_ORIGIN when set and drops it when not', (
     ['http://localhost:3001', 'http://127.0.0.1:3001'],
   );
 });
+
+// ── HTTP Host check (NE-22) ─────────────────────────────────────────────────
+
+import { loopbackHost } from '../ws-guard.ts';
+
+test('loopbackHost accepts the loopback names at this port, as the proxy sends them', () => {
+  for (const h of ['127.0.0.1:43210', 'localhost:43210', 'LOCALHOST:43210', '[::1]:43210']) {
+    assert.equal(loopbackHost(h, 43210), true, h);
+  }
+});
+
+test('loopbackHost refuses a rebound hostname, another port, a bare name and no Host', () => {
+  for (const h of [
+    'evil.example:43210',        // DNS rebinding: the page's own hostname
+    '127.0.0.1.evil.example:43210',
+    '127.0.0.1:43211',           // another loopback port
+    '127.0.0.1',                 // no port
+    'localhost',
+    '',
+    undefined,
+    '127.0.0.1:43210 ',
+    '0.0.0.0:43210',
+  ]) {
+    assert.equal(loopbackHost(h, 43210), false, String(h));
+  }
+});
+
+test('before listen (port 0) nothing matches', () => {
+  assert.equal(loopbackHost('127.0.0.1:0', 0), true, 'the literal still parses');
+  assert.equal(loopbackHost('127.0.0.1:43210', 0), false);
+});
+
+import fs from 'node:fs';
+
+test('server.ts checks the Host before routing any request or upgrade', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const handler = src.indexOf('const server = http.createServer(');
+  const firstRoute = src.indexOf("if (pathname === '/health'", handler);
+  const hostCheck = src.indexOf('if (!loopbackHost(req.headers.host, ownPort()))', handler);
+  assert.ok(handler > 0 && hostCheck > handler && hostCheck < firstRoute, 'Host check precedes every route');
+  const upgrade = src.indexOf("server.on('upgrade'");
+  const upgradeCheck = src.indexOf('if (!loopbackHost(req.headers.host, ownPort()))', upgrade);
+  assert.ok(upgrade > 0 && upgradeCheck > upgrade && upgradeCheck < src.indexOf('evaluateUpgrade(', upgrade));
+});

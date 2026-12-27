@@ -52,8 +52,14 @@ only. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older serve
 ### Security
 
 - A plugin Start now runs with permission checks bypassed, as every dispatcher launch does.
-  The managed settings' hooks and deny list still apply in bypass mode; the confirm step is
-  the operator-side control.
+  It gets no more reach than a dispatcher launch of the same task. The managed settings'
+  `permissions.deny` rules apply in bypass mode; a PreToolUse hook there blocks only if it
+  enforces rather than logs. The confirm step is the operator-side control.
+- **The backend refuses any request whose `Host` is not a loopback name at its own port**
+  (`loopbackHost`, KB NE-22), on every route and the WebSocket upgrade. Its routes have no
+  auth of their own, and loopback binding does not stop a DNS-rebound page in the
+  operator's browser from reaching them; with Start now launching a working session, that
+  matters more. CloudCLI's proxy always sends `127.0.0.1:<port>`.
 - `npm audit --omit=optional`: 0 vulnerabilities; esbuild is 0.28.2 (#1373 (id 1456)).
 
 ## [0.14.0] - 2026-12-16

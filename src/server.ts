@@ -16,7 +16,7 @@ import {
   type ControlApiOptions,
 } from './control-api.ts';
 import { loadToken, tokenPath, type TokenResult } from './queue-token.ts';
-import { evaluateUpgrade, allowedOrigins } from './ws-guard.ts';
+import { evaluateUpgrade, allowedOrigins, loopbackHost } from './ws-guard.ts';
 import { resolveAllowedPath } from './path-guard.ts';
 import { SharedRead, invalidatingWrite } from './shared-read.ts';
 import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
@@ -814,11 +814,25 @@ wss.on('connection', (ws) => {
   ws.on('close', () => clients.delete(ws));
 });
 
+/** This server's own port, once listening. 0 before that, which no Host matches. */
+function ownPort(): number {
+  const addr = server.address();
+  return addr && typeof addr === 'object' ? addr.port : 0;
+}
+
 const server = http.createServer(async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  // Before anything else, including /health: a DNS-rebound browser page must reach no
+  // route at all (see loopbackHost).
+  if (!loopbackHost(req.headers.host, ownPort())) {
+    process.stderr.write('[task-queue] request refused: Host is not this loopback port\n');
+    res.statusCode = 421;
+    res.end(JSON.stringify({ error: 'misdirected request' }));
+    return;
+  }
+
   const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
   const pathname = url.pathname;
-
-  res.setHeader('Content-Type', 'application/json');
 
   try {
     // Health
@@ -1018,6 +1032,12 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 
 // WebSocket upgrade — see ws-guard.ts for the rule and why it is shaped this way.
 server.on('upgrade', (req, socket, head) => {
+  if (!loopbackHost(req.headers.host, ownPort())) {
+    process.stderr.write('[task-queue] ws upgrade refused — Host is not this loopback port\n');
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   const decision = evaluateUpgrade(
     req.socket.remoteAddress,
     req.headers.origin,
