@@ -950,6 +950,9 @@ const server = http.createServer(async (req, res) => {
       }
       const taskData = await getTask(startMatch[1]);
       if (!taskData) { res.statusCode = 404; res.end(JSON.stringify({ error: 'task not found' })); return; }
+      // From here to the run record launchSession writes is one synchronous run (no await
+      // between them), so two Starts racing in this process can't both pass the live-run
+      // check. A dispatcher launch is another process; the claim gate covers that one.
       const running = typeof taskData.target_agent === 'string'
         ? loadRunRecord(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)
         : null;

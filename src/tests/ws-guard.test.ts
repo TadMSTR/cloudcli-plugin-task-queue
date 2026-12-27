@@ -157,3 +157,28 @@ test('crossSiteRefusal refuses any method from an Origin not on the allowlist', 
     assert.notEqual(crossSiteRefusal(method, 'application/json', 'null', SITE_ALLOWED), null);
   }
 });
+
+// IV-123: the pure functions are tested above; this pins that server.ts calls them, in the
+// right place, with the values that make them mean anything. server.ts listens at import
+// time, so this reads its source, as the Host-check test above does.
+test('server.ts refuses cross-site requests after the Host check and before any route', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const handler = src.indexOf('const server = http.createServer(');
+  const hostCheck = src.indexOf('if (!loopbackHost(req.headers.host, ownPort()))', handler);
+  const call = src.indexOf('crossSiteRefusal(', handler);
+  const firstRoute = src.indexOf("if (pathname === '/health'", handler);
+  assert.ok(hostCheck > handler && call > hostCheck && call < firstRoute, 'cross-site check sits between the Host check and the routes');
+  const args = src.slice(call, src.indexOf(');', call));
+  for (const a of ['req.method', "req.headers['content-type']", 'req.headers.origin', 'allowedOrigins()']) {
+    assert.ok(args.includes(a), `crossSiteRefusal gets ${a}`);
+  }
+});
+
+test('the start route checks for a live run on the full task id before launching', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const route = src.indexOf("const startMatch = pathname.match(");
+  const live = src.indexOf('liveRunRefusal(startMatch[1], running?.record ?? null, pidAlive)', route);
+  const refusalUse = src.indexOf('if (refusal) {', route);
+  const launch = src.indexOf('launchSession(', route);
+  assert.ok(route > 0 && live > route && live < refusalUse && refusalUse < launch, 'live-run refusal precedes the launch');
+});
