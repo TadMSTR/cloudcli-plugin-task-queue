@@ -229,7 +229,19 @@ test('the start route decides with startRefusal on the full id and answers 409 b
   const guard = src.indexOf('if (refusal) {', decide);
   const launch = src.indexOf('launchSession(', route);
   assert.ok(route > 0 && state > route && decide > state && guard > decide && guard < launch, 'decision, then its test, then the launch');
-  assert.equal(src.slice(decide + 'const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);'.length, guard).trim(), '', 'nothing between the decision and its test');
+  // The decision gets what is on disk: onDisk is a const whose true arm is that read, taken for
+  // every task with a string target_agent. Pinning the call's text alone let an inverted
+  // condition send every real task down the `absent` arm and still pass (audit R3-01).
+  const assign = src.indexOf('const onDisk = ', route);
+  assert.ok(assign > route && assign < state, 'onDisk is assigned just before the read');
+  assert.equal(src.slice(route, launch).split(/\bonDisk\s*=[^=]/).length, 2, 'onDisk is assigned once in the route');
+  assert.equal(
+    src.slice(assign, src.indexOf(';', state) + 1).replace(/\s+/g, ' '),
+    "const onDisk = typeof taskData.target_agent === 'string' "
+      + '? runRecordState(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES) '
+      + ": { kind: 'absent' as const };",
+    'onDisk is the record read for a string target_agent, absent only otherwise',
+  );  assert.equal(src.slice(decide + 'const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);'.length, guard).trim(), '', 'nothing between the decision and its test');
   const block = blockAt(src, guard + 'if (refusal) '.length);
   assert.match(block, /res\.statusCode = 409;/);
   assert.match(block, /return;\s*\}$/);
