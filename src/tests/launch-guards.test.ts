@@ -349,7 +349,8 @@ test('liveRunRefusal refuses an open run whose pid is alive', () => {
 });
 
 test('liveRunRefusal allows no record, an ended run, a dead pid or a null pid', () => {
-  const alive = (): boolean => true;
+  // Any number is "alive"; no pid is not, as pidAlive answers for null.
+  const alive = (pid: number | null | undefined): boolean => typeof pid === 'number';
   assert.equal(liveRunRefusal(T, null, alive), null);
   assert.equal(liveRunRefusal(T, { task_id: T, ended: '2026-12-27T00:00:00Z', pid: 1, launched_by: 'plugin' }, alive), null);
   assert.equal(liveRunRefusal(T, { task_id: T, ended: null, pid: 7, launched_by: 'dispatcher' }, () => false), null);
@@ -364,6 +365,79 @@ test('liveRunRefusal ignores another task that shares the file name prefix', () 
 test('pidAlive: this process is alive, an unused pid is not', () => {
   assert.equal(pidAlive(process.pid), true);
   assert.equal(pidAlive(2 ** 22 + 1), false);
+});
+
+// Audit R2-01 probes: liveness as task-dispatcher's run_alive judges the same records. Each
+// fails at 0a04498, where the check read `pid` alone and ignored start ticks.
+test('liveRunRefusal refuses when the wrapper pid is dead but the session child_pid is alive', () => {
+  const rec = { task_id: T, ended: null, pid: 100, child_pid: 200, child_pid_start_ticks: 55, launched_by: 'dispatcher' };
+  const alive = (pid: number | null | undefined, ticks: number | null | undefined): boolean => pid === 200 && ticks === 55;
+  assert.match(liveRunRefusal(T, rec, alive) ?? '', /pid 200/);
+});
+
+test('liveRunRefusal passes each pid its own start ticks', () => {
+  const seen: Array<[unknown, unknown]> = [];
+  const rec = { task_id: T, ended: null, pid: 100, pid_start_ticks: 11, child_pid: 200, child_pid_start_ticks: 22, launched_by: 'dispatcher' };
+  liveRunRefusal(T, rec, (pid, ticks) => { seen.push([pid, ticks]); return false; });
+  assert.deepEqual(seen, [[100, 11], [200, 22]]);
+});
+
+test('liveRunRefusal allows a record whose pid and child_pid are both gone', () => {
+  const rec = { task_id: T, ended: null, pid: 100, child_pid: 200, launched_by: 'dispatcher' };
+  assert.equal(liveRunRefusal(T, rec, () => false), null);
+});
+
+import { pidStartTicks, startRefusal } from '../launch-guards.ts';
+
+// comm with spaces and ')' — the parse must split after the LAST ')'.
+const STAT = (start: number): string =>
+  `4242 (claude (real) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 5 1 0 0 20 0 1 0 ${start} 1000 10 18446744073709551615\n`;
+
+test('pidStartTicks reads field 22 after the last parenthesis', () => {
+  assert.equal(pidStartTicks(4242, () => STAT(987654)), 987654);
+  assert.equal(pidStartTicks(4242, () => 'garbage'), null);
+  assert.equal(pidStartTicks(4242, () => { throw new Error('ENOENT'); }), null);
+  assert.equal(pidStartTicks(process.pid), pidStartTicks(process.pid));
+  assert.equal(typeof pidStartTicks(process.pid), 'number');
+});
+
+test('pidAlive: recorded start ticks that differ mean a reused pid, so not alive', () => {
+  assert.equal(pidAlive(4242, 987654, () => STAT(987654)), true);
+  assert.equal(pidAlive(4242, 111, () => STAT(987654)), false);
+  assert.equal(pidAlive(4242, null, () => STAT(987654)), true);   // no ticks: presence decides
+  assert.equal(pidAlive(null, null, () => STAT(1)), false);
+  assert.equal(pidAlive(0, null, () => STAT(1)), false);
+  const own = pidStartTicks(process.pid);
+  assert.equal(pidAlive(process.pid, own), true);
+  assert.equal(pidAlive(process.pid, (own ?? 0) + 1), false);
+});
+
+// ── startRefusal: the Start route's whole decision (audit R2-01, R2-03) ──
+
+const APPROVED = { queue_location: 'queue', status: 'approved' };
+const yes = (pid: number | null | undefined): boolean => typeof pid === 'number';
+
+test('startRefusal launches an approved task with no record on disk', () => {
+  assert.equal(startRefusal(T, APPROVED, { kind: 'absent' }, yes), null);
+});
+
+test('startRefusal refuses on the task first', () => {
+  assert.match(startRefusal(T, { queue_location: 'queue', status: 'parked' }, { kind: 'absent' }, yes) ?? '', /not approved/);
+});
+
+test('startRefusal fails closed on an unreadable record and names the file', () => {
+  const r = startRefusal(T, APPROVED, { kind: 'unreadable', path: '/x/developer-a5aa2b50.json', reason: 'could not be read as a JSON file' }, () => false);
+  assert.match(r ?? '', /can't be read/);
+  assert.match(r ?? '', /developer-a5aa2b50\.json/);
+});
+
+test('startRefusal refuses a live record and allows an ended one', () => {
+  const rec = (ended: string | null) => ({
+    kind: 'record' as const,
+    loaded: { path: '/x', record: { run_id: 'r', task_id: T, agent: 'developer', launched_by: 'plugin', run_as_user: null, launcher: null, workflow_mode: 'auto', started: '', pid: 4242, ended, exit_code: null, reaped: null, exited: null, outcome: null, log_path: '' } },
+  });
+  assert.match(startRefusal(T, APPROVED, rec(null), yes) ?? '', /already running/);
+  assert.equal(startRefusal(T, APPROVED, rec('2026-12-27T00:00:00Z'), yes), null);
 });
 
 // ── startEnv ────────────────────────────────────────────────────────────────

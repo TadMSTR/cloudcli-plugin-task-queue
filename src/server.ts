@@ -24,12 +24,13 @@ import { readPage, queryInt } from './paging.ts';
 import type { DeadLetter, HeadlessRun, HeadlessRunDetail, Task } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
-import { preLaunchEnv, launchRefusal, liveRunRefusal, pidAlive, startEnv } from './launch-guards.ts';
+import { preLaunchEnv, pidAlive, startEnv, startRefusal } from './launch-guards.ts';
 import {
   loadRunRecord,
   outcomeLabel,
   toHeadlessRunView,
   compareRuns,
+  runRecordState,
   type RunRecord,
 } from './run-record.ts';
 import {
@@ -953,10 +954,13 @@ const server = http.createServer(async (req, res) => {
       // From here to the run record launchSession writes is one synchronous run (no await
       // between them), so two Starts racing in this process can't both pass the live-run
       // check. A dispatcher launch is another process; the claim gate covers that one.
-      const running = typeof taskData.target_agent === 'string'
-        ? loadRunRecord(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)
-        : null;
-      const refusal = launchRefusal(taskData) ?? liveRunRefusal(startMatch[1], running?.record ?? null, pidAlive);
+      const onDisk = typeof taskData.target_agent === 'string'
+        ? runRecordState(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)
+        : { kind: 'absent' as const };
+      if (onDisk.kind === 'unreadable') {
+        console.error(`[task-queue] Start of ${startMatch[1]}: run record ${onDisk.path} unreadable (${onDisk.reason})`);
+      }
+      const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);
       if (refusal) {
         res.statusCode = 409;
         res.end(JSON.stringify({ ok: false, error: `not launching: ${refusal}` }));

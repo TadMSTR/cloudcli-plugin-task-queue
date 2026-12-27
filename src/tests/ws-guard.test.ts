@@ -158,6 +158,16 @@ test('crossSiteRefusal refuses any method from an Origin not on the allowlist', 
   }
 });
 
+// Audit R2-03: near misses, which a prefix, substring or normalising match would let through.
+test('crossSiteRefusal refuses Origins that only resemble an allowed one', () => {
+  assert.ok(SITE_ALLOWED.includes('http://localhost:3001'), 'fixture premise');
+  for (const origin of ['http://localhost:30010', 'http://localhost:3001.evil.example',
+    'http://localhost:3001/', 'HTTP://LOCALHOST:3001', 'https://localhost:3001', 'http://localhost:300',
+    ' http://localhost:3001']) {
+    assert.notEqual(crossSiteRefusal('GET', undefined, origin, SITE_ALLOWED), null, origin);
+  }
+});
+
 // IV-123: the pure functions are tested above; this pins that server.ts calls them, in the
 // right place, with the values that make them mean anything. server.ts listens at import
 // time, so this reads its source, as the Host-check test above does.
@@ -174,11 +184,43 @@ test('server.ts refuses cross-site requests after the Host check and before any 
   }
 });
 
-test('the start route checks for a live run on the full task id before launching', () => {
+// Audit R2-03: pin the USE of each guard's result, not only the call. At 0a04498 these tests
+// passed with `void liveRunRefusal(...)` and with `if (crossSite && false)`.
+
+/** The text of the `{ ... }` block that opens at `open` (the index of its `{`). */
+function blockAt(src: string, open: number): string {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) return src.slice(open, i + 1);
+  }
+  return '';
+}
+
+test('server.ts answers 403 and returns when crossSiteRefusal refuses', () => {
   const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
-  const route = src.indexOf("const startMatch = pathname.match(");
-  const live = src.indexOf('liveRunRefusal(startMatch[1], running?.record ?? null, pidAlive)', route);
-  const refusalUse = src.indexOf('if (refusal) {', route);
+  const assign = src.indexOf('const crossSite = crossSiteRefusal(');
+  const guard = src.indexOf('if (crossSite) {', assign);
+  assert.ok(assign > 0 && guard > assign, 'the result is tested by a bare `if (crossSite) {`');
+  assert.equal(src.slice(src.indexOf(');', assign) + 2, guard).trim(), '', 'nothing between the call and its test');
+  const block = blockAt(src, guard + 'if (crossSite) '.length);
+  assert.match(block, /res\.statusCode = 403;/);
+  assert.match(block, /return;\s*\}$/);
+});
+
+test('the start route decides with startRefusal on the full id and answers 409 before launching', () => {
+  const src = fs.readFileSync(new URL('../server.ts', import.meta.url), 'utf-8');
+  const route = src.indexOf('const startMatch = pathname.match(');
+  const decide = src.indexOf('const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);', route);
+  const state = src.indexOf('runRecordState(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)', route);
+  const guard = src.indexOf('if (refusal) {', decide);
   const launch = src.indexOf('launchSession(', route);
-  assert.ok(route > 0 && live > route && live < refusalUse && refusalUse < launch, 'live-run refusal precedes the launch');
+  assert.ok(route > 0 && state > route && decide > state && guard > decide && guard < launch, 'decision, then its test, then the launch');
+  assert.equal(src.slice(decide + 'const refusal = startRefusal(startMatch[1], taskData, onDisk, pidAlive);'.length, guard).trim(), '', 'nothing between the decision and its test');
+  const block = blockAt(src, guard + 'if (refusal) '.length);
+  assert.match(block, /res\.statusCode = 409;/);
+  assert.match(block, /return;\s*\}$/);
+  // The route's only refusal: no inline liveRunRefusal or launchRefusal beside it.
+  const between = src.slice(route, launch);
+  assert.ok(!between.includes('liveRunRefusal(') && !between.includes('launchRefusal('));
 });

@@ -342,7 +342,7 @@ test('two open runs sort most-recently-started first', () => {
 // place, so the read was extracted here rather than the gap being accepted.
 
 import os from 'node:os';
-import { loadRunRecord } from '../run-record.ts';
+import { loadRunRecord, runRecordState } from '../run-record.ts';
 
 function tmpdir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'run-record-test-'));
@@ -455,4 +455,56 @@ test('an arbitrary string cannot ride into a persisted history note', () => {
   // the control API persists into the task's history.
   assert.equal(toStartMode('review"; DROP'), null);
   assert.equal(toStartMode('<img src=x onerror=1>'), null);
+});
+
+// ── runRecordState: absent vs unreadable, for the Start route (audit R2-01) ──
+
+test('runRecordState: no file is absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  assert.deepEqual(runRecordState(dir, 'developer', TASK, [dir]), { kind: 'absent' });
+});
+
+test('runRecordState: a readable record is a record', () => {
+  const dir = fs.realpathSync(tmpdir());
+  writeRecord(dir, 'developer', TASK, { pid: 4242 });
+  const st = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(st.kind, 'record');
+  assert.equal(st.kind === 'record' ? st.loaded.record.pid : 0, 4242);
+});
+
+test('runRecordState: corrupt JSON, a non-record and a guard-refused link are unreadable', () => {
+  const dir = fs.realpathSync(tmpdir());
+  const file = path.join(dir, runRecordFileName('developer', TASK));
+  fs.writeFileSync(file, '{"task_id": "secret-text-here');
+  const corrupt = runRecordState(dir, 'developer', TASK, [dir]);
+  assert.equal(corrupt.kind, 'unreadable');
+  // A fixed reason: the file's text never reaches the HTTP answer or the log.
+  assert.ok(corrupt.kind === 'unreadable' && !corrupt.reason.includes('secret-text-here'));
+  fs.writeFileSync(file, JSON.stringify({ agent: 'developer' }));
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+  fs.unlinkSync(file);
+  const outside = fs.realpathSync(tmpdir());
+  fs.writeFileSync(path.join(outside, 'r.json'), JSON.stringify(record({ task_id: TASK })));
+  fs.symlinkSync(path.join(outside, 'r.json'), file);
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+});
+
+test('runRecordState: a dangling link is unreadable, not absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  fs.symlinkSync(path.join(dir, 'nowhere.json'), path.join(dir, runRecordFileName('developer', TASK)));
+  assert.equal(runRecordState(dir, 'developer', TASK, [dir]).kind, 'unreadable');
+});
+
+test('runRecordState: an lstat error other than ENOENT is unreadable, not absent', () => {
+  const dir = fs.realpathSync(tmpdir());
+  const notADir = path.join(dir, 'file');
+  fs.writeFileSync(notADir, '');
+  const st = runRecordState(notADir, 'developer', TASK, [dir]);   // ENOTDIR
+  assert.equal(st.kind, 'unreadable');
+  assert.match(st.kind === 'unreadable' ? st.reason : '', /ENOTDIR/);
+});
+
+test('parseRunRecord keeps pid_start_ticks', () => {
+  assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 123 })?.pid_start_ticks, 123);
+  assert.equal(parseRunRecord({ ...record({}), pid_start_ticks: 'x' })?.pid_start_ticks, null);
 });
