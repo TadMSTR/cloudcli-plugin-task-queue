@@ -236,6 +236,23 @@ test('a record with no readable log still renders — the audit launcher', () =>
   assert.equal(view.outcome, 'ended, exit code unknown');
 });
 
+test('dispatcher-return and dispatcher-crossagent records parse and render as written (#1737)', () => {
+  // launched_by is a free string, shown raw as "via <value>". Nothing enumerates it, so a
+  // value this plugin has never heard of must still come through untouched.
+  for (const launched_by of ['dispatcher-return', 'dispatcher-crossagent']) {
+    const r = parseRunRecord({
+      run_id: 'r', task_id: TASK, agent: 'developer', launched_by,
+      pid: 100, started: '2026-12-17T10:00:00.000Z', ended: '2026-12-17T10:05:00.000Z',
+      exit_code: 0, reaped: 'exited', log_path: '/l.log',
+    });
+    assert.ok(r, launched_by);
+    assert.equal(r.launched_by, launched_by);
+    const view = toHeadlessRunView(sources({ agent: 'developer', record: r }));
+    assert.equal(view.launched_by, launched_by);
+    assert.equal(view.outcome, 'exit 0');
+  }
+});
+
 test('the record wins on times over the log file', () => {
   // The 26 logs copy-migrated on 2026-08-27 have a birthtime months after their mtime.
   // A record knows when the process started and needs no such defence.

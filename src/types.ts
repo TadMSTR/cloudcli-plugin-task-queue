@@ -76,6 +76,11 @@ export interface Task {
   /** Status to return to on unpark. Present only while status === 'parked'. */
   parked_from?: string;
   /**
+   * Where task-queue-mcp found the record: `queue`, `archive` or `dead-letters`. Set by
+   * the read API, not stored in the YAML. Start refuses anything but `queue`.
+   */
+  queue_location?: string;
+  /**
    * Written by task-dispatcher while a task sits at `routing-failed`. Read-only here — it
    * is what lets the detail panel say when the next attempt is due instead of leaving the
    * status as a bare word.

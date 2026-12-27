@@ -21,7 +21,7 @@ import { resolveAllowedPath } from './path-guard.ts';
 import { SharedRead, invalidatingWrite } from './shared-read.ts';
 import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
 import { readPage, queryInt } from './paging.ts';
-import type { DeadLetter, HeadlessRun, HeadlessRunDetail } from './types.ts';
+import type { DeadLetter, HeadlessRun, HeadlessRunDetail, Task } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
 import { preLaunchEnv, launchRefusal, startEnv } from './launch-guards.ts';
@@ -144,23 +144,6 @@ const LAUNCH_POLICY: { policy: LaunchPolicy | null; error: string | null } = (()
 
 // ── Task reads (task-queue-mcp read API) ──────────────────────────────
 
-// Deliberately looser than the `Task` in types.ts: this is whatever the API returned, so
-// every field is optional and unknown keys pass through to the client untouched. The UI
-// side gets the strict shape. Only the fields this file actually reads are named.
-interface Task {
-  id?: string;
-  task_type?: string;
-  target_agent?: string;
-  status?: string;
-  summary?: string;
-  created?: unknown;
-  queue_location?: string;
-  /** Passed to the launcher on Start so a `manual-then-auto` task keeps its chain. */
-  workflow_mode?: string;
-  payload?: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
 interface TaskPage {
   tasks: Task[];
   /** How many records matched, which may exceed tasks.length. */
@@ -270,7 +253,9 @@ async function listDeadLetters(): Promise<{ deadLetters: DeadLetter[]; truncated
   const deadLetters: DeadLetter[] = [];
   for (const t of page.tasks) {
     if (t.queue_location !== 'dead-letters') continue;
-    const dl = toDeadLetter(t as Record<string, unknown>);
+    // A wire record, typed as types.ts's Task but never validated as one; toDeadLetter
+    // checks every field it reads.
+    const dl = toDeadLetter(t as unknown as Record<string, unknown>);
     if (dl) deadLetters.push(dl);
   }
   return { deadLetters, truncated: page.truncated };
@@ -399,7 +384,7 @@ function closeRunRecord(
  */
 async function recordStartInQueue(
   taskId: string,
-  taskData: Record<string, unknown>,
+  taskData: Task,
   mode: StartMode,
 ): Promise<void> {
   const current = typeof taskData.status === 'string' ? taskData.status : '';

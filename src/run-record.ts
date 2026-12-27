@@ -31,7 +31,9 @@ export interface RunRecord {
   agent: string;
   /**
    * 'dispatcher' | 'dispatcher-audit' | 'dispatcher-fixer' | 'dispatcher-fixcheck' |
-   * 'plugin' — who started it.
+   * 'dispatcher-return' | 'dispatcher-crossagent' | 'plugin' — who started it. A free
+   * string, rendered raw ("via <value>"): this list is documentation, and a value missing
+   * from it still parses and shows (#1737).
    */
   launched_by: string;
   run_as_user: string | null;
