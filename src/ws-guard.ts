@@ -75,3 +75,33 @@ export function loopbackHost(host: string | undefined, port: number): boolean {
   if (!host) return false;
   return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(host.toLowerCase());
 }
+
+/**
+ * Why an HTTP request looks like a cross-site browser request rather than CloudCLI's proxy,
+ * or null if it doesn't. Checked right after loopbackHost, before any route.
+ *
+ * WHY (CodeRabbit CR-04, task-queue-plugin-qol-2026-12). The Host check stops a rebound page,
+ * not a page on another origin that POSTs to `http://127.0.0.1:<port>/tasks/<id>/start`. The
+ * browser sends that as a "simple" request, with no preflight, so long as its Content-Type is
+ * text/plain, form-urlencoded or multipart. It can't read the answer, but the Start has
+ * already happened. Two checks end it:
+ *
+ * - a POST must say `application/json`. A page can only send that after a CORS preflight,
+ *   which this server never answers. CloudCLI's proxy forwards the browser's
+ *   `application/json`, or defaults to it, so the tab is unaffected.
+ * - an Origin, when present, must be on the allowlist. The proxy forwards no Origin, and a
+ *   browser adds one to every cross-origin request.
+ */
+export function crossSiteRefusal(
+  method: string | undefined,
+  contentType: string | undefined,
+  origin: string | undefined,
+  allowed: string[],
+): string | null {
+  if (origin !== undefined && !allowed.includes(origin)) return `origin not allowed: ${origin}`;
+  if (method === 'POST') {
+    const media = (contentType ?? '').split(';')[0].trim().toLowerCase();
+    if (media !== 'application/json') return `POST content-type is not application/json: ${contentType ?? '<none>'}`;
+  }
+  return null;
+}

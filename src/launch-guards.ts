@@ -247,5 +247,54 @@ export function launchRefusal(task: { queue_location?: unknown; status?: unknown
   if (location !== 'queue') return `task is in ${location}, not the live queue`;
   const status = typeof task.status === 'string' ? task.status : '';
   if (isTerminal(status)) return `task is ${status}`;
+  // Only `approved`: the dispatcher launches nothing else, and the UI shows Start for nothing
+  // else. Before this the route launched `submitted`, `parked` and `in-progress` tasks too,
+  // so any local process could start a bypass session on work nobody had approved
+  // (audit F-02, task-queue-plugin-qol-2026-12). A Start leaves the task `approved` on
+  // purpose (see recordStartInQueue), so this alone does not stop a second Start:
+  // liveRunRefusal does.
+  if (status !== 'approved') return `task is ${status || 'of unknown status'}, not approved`;
   return null;
+}
+
+/**
+ * Why a Start must not launch, given the run record already on disk for this agent and task,
+ * or null if it may.
+ *
+ * A Start leaves its task at `approved`, so the button is still there after a launch, and a
+ * dispatcher launch is `approved` too until its session claims the task. Since v0.15.0 a
+ * direct-run Start really runs, so a second click started a second unattended session on the
+ * same task in the same project directory (audit F-01). The record the first launch wrote
+ * (plugin or dispatcher; both use the same file name) is the evidence: still open, with a pid
+ * that is alive, means a session for this task is running now.
+ *
+ * `alive` is injected so this stays a pure function. A dead pid, a null pid or an ended run
+ * do not refuse: the reaper may not have closed the record yet, and a record that only says
+ * "once started" is not a running session.
+ */
+export function liveRunRefusal(
+  taskId: string,
+  record: { task_id: string; ended: string | null; pid: number | null; launched_by?: string } | null,
+  alive: (pid: number) => boolean,
+): string | null {
+  if (!record || record.ended !== null || typeof record.pid !== 'number') return null;
+  // The file name carries only the id's first 8 characters; another task sharing them is
+  // not this task's session.
+  if (record.task_id !== taskId) return null;
+  if (!alive(record.pid)) return null;
+  return `a session for this task is already running (pid ${record.pid}, `
+    + `started by ${record.launched_by ?? 'unknown'})`;
+}
+
+/**
+ * Whether a pid names a live process. EPERM counts as alive: a run-as launch's pid is a sudo
+ * process owned by root, which this uid may not signal but which is running.
+ */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }

@@ -111,7 +111,12 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     };
   }
 
+  // Set at unmount. A late read, or a run-detail load, must not render or save into a tab
+  // CloudCLI has already torn down (CodeRabbit CR-02).
+  let disposed = false;
+
   function saveView(): void {
+    if (disposed) return;
     saveViewState(store, viewState());
   }
 
@@ -165,6 +170,10 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // When the latest loadTasks() whose list read SUCCEEDED started, on the monotonic clock.
   // A failed refresh covers nothing: its error stays on screen until something re-reads.
   let lastGoodLoadStartedAt = -Infinity;
+  // The page the rows on screen belong to. A page read that fails keeps those rows, so the
+  // page number goes back to theirs rather than labelling them with the page that failed
+  // (CodeRabbit CR-03). It starts at the restored page, so a failed first read keeps it.
+  let shownPage = state.page;
 
   /** A GET for the backend's /tasks route, as api.rpc takes it (no leading slash). */
   function tasksRoute(params: Record<string, string | number | undefined>): string {
@@ -221,9 +230,11 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
           return;
         }
       }
+      shownPage = state.page;
     } else {
       const failed = [open, paged].find((r): r is PromiseRejectedResult => r.status === 'rejected');
       state.error = (failed?.reason as Error).message;
+      state.page = shownPage;
     }
     // Runs refresh on the same cadence as the task list rather than on their own timer.
     // There is nothing to stream: `claude -p` writes its final message on exit, so a run
@@ -278,13 +289,28 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
   /** Copy start prompt: the interactive Start. Paste it into a chat with the agent. */
   async function handleCopyPrompt(taskId: string): Promise<void> {
-    await handleCopyCommand(startPrompt(taskId), 'Start prompt copied — paste it into a chat with the agent');
+    let prompt: string;
+    try {
+      prompt = startPrompt(taskId);
+    } catch {
+      // Not the id shape the routes accept: copy nothing (audit F-03).
+      state.error = 'Not copied: this task\'s id is not a valid task id';
+      render(api.context);
+      return;
+    }
+    await handleCopyCommand(prompt, 'Start prompt copied — paste it into a chat with the agent');
   }
+
+  // The copy fallback lives on document.body, outside root, so unmount's innerHTML reset
+  // doesn't reach it. One at a time, and removed at cleanup (CodeRabbit CR-01).
+  let copyFallback: HTMLElement | null = null;
 
   /** A read-only, pre-selected text field over the panel, for when the clipboard refuses. */
   function showCopyFallback(text: string): void {
+    copyFallback?.remove();
     const c = themeColors(api.context.theme === 'dark');
     const box = document.createElement('div');
+    copyFallback = box;
     Object.assign(box.style, {
       position: 'fixed', bottom: '20px', right: '20px', width: 'min(520px, calc(100vw - 40px))',
       background: c.surface, color: c.text, border: `1px solid ${c.warn}`, borderRadius: '4px',
@@ -304,7 +330,10 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     close.textContent = 'Close';
     close.style.cssText = `margin-top:6px;background:transparent;color:${c.muted};border:1px solid ${c.border};`
       + `border-radius:3px;padding:2px 8px;font-size:11px;font-family:${MONO};cursor:pointer;`;
-    close.addEventListener('click', () => box.remove());
+    close.addEventListener('click', () => {
+      box.remove();
+      if (copyFallback === box) copyFallback = null;
+    });
     box.append(label, field, close);
     document.body.appendChild(box);
     field.focus();
@@ -397,17 +426,14 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       + 'a dispatcher launch does. Nobody is there to answer its questions.\n\n'
       + 'To work the task in a chat you can watch, use Copy start prompt instead.',
     )) return;
-    pendingActions.add(taskId);
-    try {
-      await api.rpc('POST', `tasks/${taskId}/start`, { mode: 'auto' });
-      state.error = null;
-      showToast(`Headless session launched for ${agent || 'the task\'s agent'}`);
-    } catch (err) {
-      state.error = (err as Error).message;
-      render(api.context);
-    } finally {
-      pendingActions.delete(taskId);
-    }
+    // Through mutateThenRefresh, so the list, the detail and the run link are re-read after
+    // a launch: the task stays `approved`, and a stale view invited a second Start (audit
+    // F-01). The backend now refuses that one too, while the first session's pid is alive.
+    await mutateThenRefresh(
+      taskId,
+      () => api.rpc('POST', `tasks/${taskId}/start`, { mode: 'auto' }),
+      `Headless session launched for ${agent || 'the task\'s agent'}`,
+    );
   }
 
   async function handleCancel(taskId: string): Promise<void> {
@@ -530,6 +556,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   });
 
   function render(ctx: PluginContext): void {
+    if (disposed) return;
     const c = themeColors(ctx.theme === 'dark');
     const view = currentView();
     captureScroll();
@@ -773,6 +800,11 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     // to a chat, and this is the last moment root still holds the scroll offset.
     captureScroll();
     saveView();
+    disposed = true;
+    listLoads.retire();
+    detailLoads.retire();
+    copyFallback?.remove();
+    copyFallback = null;
     if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
     if (wsClient) wsClient.close();
     if (unsubCtx) unsubCtx();

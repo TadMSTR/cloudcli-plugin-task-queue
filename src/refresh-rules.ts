@@ -16,10 +16,20 @@ export const WATCH_DEBOUNCE_MS = 1000;
  */
 export class Latest {
   private generation = 0;
+  private retired = false;
 
   begin(): () => boolean {
     const mine = ++this.generation;
-    return () => mine === this.generation;
+    return () => !this.retired && mine === this.generation;
+  }
+
+  /**
+   * No load from this instance applies again, pending or later. Called when the tab is
+   * unmounted: a read still in flight would otherwise render, and save its view state over
+   * the one the next mount restores from (CodeRabbit CR-02).
+   */
+  retire(): void {
+    this.retired = true;
   }
 }
 

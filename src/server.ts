@@ -16,7 +16,7 @@ import {
   type ControlApiOptions,
 } from './control-api.ts';
 import { loadToken, tokenPath, type TokenResult } from './queue-token.ts';
-import { evaluateUpgrade, allowedOrigins, loopbackHost } from './ws-guard.ts';
+import { evaluateUpgrade, allowedOrigins, loopbackHost, crossSiteRefusal } from './ws-guard.ts';
 import { resolveAllowedPath } from './path-guard.ts';
 import { SharedRead, invalidatingWrite } from './shared-read.ts';
 import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
@@ -24,7 +24,7 @@ import { readPage, queryInt } from './paging.ts';
 import type { DeadLetter, HeadlessRun, HeadlessRunDetail, Task } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
-import { preLaunchEnv, launchRefusal, startEnv } from './launch-guards.ts';
+import { preLaunchEnv, launchRefusal, liveRunRefusal, pidAlive, startEnv } from './launch-guards.ts';
 import {
   loadRunRecord,
   outcomeLabel,
@@ -830,6 +830,18 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: 'misdirected request' }));
     return;
   }
+  const crossSite = crossSiteRefusal(
+    req.method,
+    req.headers['content-type'],
+    req.headers.origin,
+    allowedOrigins(),
+  );
+  if (crossSite) {
+    process.stderr.write(`[task-queue] request refused: ${crossSite}\n`);
+    res.statusCode = 403;
+    res.end(JSON.stringify({ error: 'forbidden' }));
+    return;
+  }
 
   const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
   const pathname = url.pathname;
@@ -938,7 +950,10 @@ const server = http.createServer(async (req, res) => {
       }
       const taskData = await getTask(startMatch[1]);
       if (!taskData) { res.statusCode = 404; res.end(JSON.stringify({ error: 'task not found' })); return; }
-      const refusal = launchRefusal(taskData);
+      const running = typeof taskData.target_agent === 'string'
+        ? loadRunRecord(LAUNCH_LOG_DIR, taskData.target_agent, startMatch[1], PREVIEW_ALLOWED_PREFIXES)
+        : null;
+      const refusal = launchRefusal(taskData) ?? liveRunRefusal(startMatch[1], running?.record ?? null, pidAlive);
       if (refusal) {
         res.statusCode = 409;
         res.end(JSON.stringify({ ok: false, error: `not launching: ${refusal}` }));

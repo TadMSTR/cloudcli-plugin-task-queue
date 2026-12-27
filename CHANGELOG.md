@@ -4,8 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [0.15.0] - 2026-12-27
 
-Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life
-only. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older servers.
+Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,
+and one permission change: a Start now runs its session with permission checks bypassed, as
+the dispatcher does (see Security). Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older servers.
 
 ### Fixed
 
@@ -43,6 +44,9 @@ only. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older serve
   `dispatcher-crossagent` (#1737 (id 1820)). Nothing enumerates the values; a test pins
   that both parse and render as written.
 - `launch-policy.ts` no longer says the roster ships "beside the dispatcher" (#549 (id 632)).
+- The copy fallback box is one at a time and goes at unmount; a read still pending at
+  unmount no longer renders or saves the view; a failed page read keeps the page number of
+  the rows on screen (CodeRabbit CR-01, CR-02, CR-03).
 
 ### Added
 
@@ -54,7 +58,20 @@ only. Pairs with task-queue-mcp 0.22.0 (`offset`), and works against older serve
 - A plugin Start now runs with permission checks bypassed, as every dispatcher launch does.
   It gets no more reach than a dispatcher launch of the same task. The managed settings'
   `permissions.deny` rules apply in bypass mode; a PreToolUse hook there blocks only if it
-  enforces rather than logs. The confirm step is the operator-side control.
+  enforces rather than logs.
+- **`POST /tasks/:id/start` launches only an `approved` task, and only one session at a
+  time.** It used to launch any non-terminal task, and a second Start on the same task (the
+  button stays after a launch, because the task stays `approved`) ran a second session. It
+  now answers `409` for any other status, and while an open run record for the task has a
+  live pid. The tab re-reads the task after a Start. The confirm dialog guards the
+  operator's own click; the port trusts every local process as the operator (audit F-01,
+  F-02).
+- **A cross-site browser request is refused (`403`):** a `POST` must be
+  `application/json`, and an `Origin`, when present, must be on the allowlist
+  (`crossSiteRefusal`). The Host check alone did not stop a page on another origin POSTing
+  a simple request to `127.0.0.1:<port>` (CodeRabbit CR-04).
+- Copy start prompt copies nothing for an id that isn't the route id shape; `startPrompt`
+  checks it (audit F-03).
 - **The backend refuses any request whose `Host` is not a loopback name at its own port**
   (`loopbackHost`, KB NE-22), on every route and the WebSocket upgrade. Its routes have no
   auth of their own, and loopback binding does not stop a DNS-rebound page in the

@@ -246,7 +246,15 @@ proxy sends `127.0.0.1:<port>`. The rule is `loopbackHost` in `src/ws-guard.ts`.
 
 WebSocket upgrade is handled on the same port. Clients receive `{type: "connected", version}` on connect and `{type: "tasks", changed}` when task files change.
 
-The upgrade handler gates on the **peer address** first: the server binds `127.0.0.1` on an ephemeral port, so a non-loopback peer is refused outright. An `Origin` is then checked against the allowlist **only if one is present**. A loopback peer that sends no `Origin` is accepted, because that is what CloudCLI's own plugin WS proxy looks like — the `ws` client library sends no `Origin` unless one is passed, and that leg is already authenticated by CloudCLI before the proxy is invoked. A present-but-wrong `Origin` is still refused.
+**A request from a browser on another site is refused with a `403`**, also before any route:
+a `POST` must carry `Content-Type: application/json`, and an `Origin`, when there is one, must
+be on the allowlist. A page on another origin can send a text/plain or form `POST` to
+`127.0.0.1:<port>` without a CORS preflight; it can't read the answer, but a Start would
+already have happened. `application/json` needs a preflight this server never answers.
+CloudCLI's proxy forwards the browser's `application/json` (or defaults to it) and no
+`Origin`, so the tab is unaffected. The rule is `crossSiteRefusal` in `src/ws-guard.ts`.
+
+After the `Host` check, the upgrade handler gates on the **peer address**: the server binds `127.0.0.1` on an ephemeral port, so a non-loopback peer is refused outright. An `Origin` is then checked against the allowlist **only if one is present**. A loopback peer that sends no `Origin` is accepted, because that is what CloudCLI's own plugin WS proxy looks like — the `ws` client library sends no `Origin` unless one is passed, and that leg is already authenticated by CloudCLI before the proxy is invoked. A present-but-wrong `Origin` is still refused.
 
 > Do not "harden" this by rejecting a missing `Origin`. v0.4.0 did exactly that and 403'd every connect for three weeks, because the only client that reaches this port is the trusted proxy. The loopback bind is the boundary. The rule is a pure function in `src/ws-guard.ts` with tests for all three cases.
 
@@ -268,8 +276,15 @@ the task's free text.
 no more reach than a dispatcher launch of the same task. What still binds it is what binds
 that one: the `permissions.deny` rules in the host's managed settings, which apply in bypass
 mode, and any PreToolUse hooks configured there, which block only if they are set to enforce
-rather than log. Check your own host's settings before relying on either. The confirm step
-is the operator-side control. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails
+rather than log. Check your own host's settings before relying on either.
+
+**Which tasks can be started is the backend's rule, not the button's.** `POST
+/tasks/:id/start` launches only an `approved` task in the live queue, as the dispatcher does,
+and refuses (`409`) while a session for the same task is still running: an open run record
+whose pid is alive, from a plugin or a dispatcher launch. The confirm dialog guards your own
+click and nothing else. The port has no auth of its own: every local process that can reach
+it is trusted as the operator, which is the same reach that process already has through the
+agents' `.env` files and the queue. `npm run gate:argv` reads the dispatcher's direct-run argv from its `main` and fails
 if this plugin's differs.
 
 The session's environment matches a dispatcher launch: the agent's `.env` layered over the

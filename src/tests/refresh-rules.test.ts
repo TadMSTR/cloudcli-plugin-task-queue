@@ -72,3 +72,13 @@ test('the UI rule and the server watcher use the same debounce constant', () => 
   // Only a refresh whose list read succeeded counts as covering an event.
   assert.match(index, /state\.error = null;\s*lastGoodLoadStartedAt = Math\.max\(lastGoodLoadStartedAt, startedAt\);/);
 });
+
+// CodeRabbit CR-02 (task-queue-plugin-qol-2026-12): a read still pending when CloudCLI
+// unmounts the tab must not apply, render or save the view over a newer instance's.
+test('retire() makes every pending and later load stale', () => {
+  const loads = new Latest();
+  const pending = loads.begin();
+  loads.retire();
+  assert.equal(pending(), false);
+  assert.equal(loads.begin()(), false);
+});

@@ -127,3 +127,33 @@ test('server.ts checks the Host before routing any request or upgrade', () => {
   const upgradeCheck = src.indexOf('if (!loopbackHost(req.headers.host, ownPort()))', upgrade);
   assert.ok(upgrade > 0 && upgradeCheck > upgrade && upgradeCheck < src.indexOf('evaluateUpgrade(', upgrade));
 });
+
+// ── crossSiteRefusal: CodeRabbit CR-04 (task-queue-plugin-qol-2026-12) ──────
+
+import { crossSiteRefusal } from '../ws-guard.ts';
+
+const SITE_ALLOWED = ['https://cloudcli.example', 'http://localhost:3001'];
+
+test('crossSiteRefusal passes what the CloudCLI proxy sends', () => {
+  // The proxy forwards the browser's application/json (or defaults to it) and no Origin.
+  assert.equal(crossSiteRefusal('POST', 'application/json', undefined, SITE_ALLOWED), null);
+  assert.equal(crossSiteRefusal('POST', 'application/json; charset=utf-8', undefined, SITE_ALLOWED), null);
+  assert.equal(crossSiteRefusal('POST', 'Application/JSON', undefined, SITE_ALLOWED), null);
+  assert.equal(crossSiteRefusal('GET', undefined, undefined, SITE_ALLOWED), null);
+  assert.equal(crossSiteRefusal('POST', 'application/json', 'http://localhost:3001', SITE_ALLOWED), null);
+});
+
+test('crossSiteRefusal refuses a simple-request POST a page can send without a preflight', () => {
+  for (const ct of [undefined, '', 'text/plain', 'text/plain;charset=UTF-8',
+    'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x',
+    'application/jsonx', 'text/plain; x=application/json']) {
+    assert.notEqual(crossSiteRefusal('POST', ct, undefined, SITE_ALLOWED), null, String(ct));
+  }
+});
+
+test('crossSiteRefusal refuses any method from an Origin not on the allowlist', () => {
+  for (const method of ['GET', 'POST']) {
+    assert.notEqual(crossSiteRefusal(method, 'application/json', 'https://evil.example', SITE_ALLOWED), null);
+    assert.notEqual(crossSiteRefusal(method, 'application/json', 'null', SITE_ALLOWED), null);
+  }
+});

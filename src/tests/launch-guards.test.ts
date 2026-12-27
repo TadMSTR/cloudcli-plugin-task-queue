@@ -320,12 +320,50 @@ test('Start refuses a terminal task in the live queue', () => {
   }
 });
 
-test('Start allows live, unfinished work', () => {
-  for (const status of ['submitted', 'approved', 'in-progress', 'parked', 'routing-failed']) {
-    assert.equal(launchRefusal({ queue_location: 'queue', status }), null, status);
-  }
+test('Start allows an approved task in the live queue', () => {
+  assert.equal(launchRefusal({ queue_location: 'queue', status: 'approved' }), null);
   // A record with no location predates queue_location and was read from the live queue.
   assert.equal(launchRefusal({ status: 'approved' }), null);
+});
+
+// audit F-01/F-02 (task-queue-plugin-qol-2026-12): the route launched any non-terminal
+// task. The UI shows Start only for `approved`, and the dispatcher launches only
+// `approved`; the route's rule is now the same.
+test('Start refuses every live status but approved', () => {
+  for (const status of ['submitted', 'pending-approval', 'in-progress', 'parked', 'routing-failed', '']) {
+    assert.match(launchRefusal({ queue_location: 'queue', status }) ?? '', /not approved/, status);
+  }
+  assert.match(launchRefusal({ queue_location: 'queue' }) ?? '', /not approved/);
+});
+
+// ── liveRunRefusal: a second Start of a task whose session is still running ──
+
+import { liveRunRefusal, pidAlive } from '../launch-guards.ts';
+
+const T = 'a5aa2b50-6cba-4334-8158-1f9805f797a3';
+
+test('liveRunRefusal refuses an open run whose pid is alive', () => {
+  const r = liveRunRefusal(T, { task_id: T, ended: null, pid: 4242, launched_by: 'plugin' }, (pid) => pid === 4242);
+  assert.match(r ?? '', /4242/);
+  assert.match(r ?? '', /plugin/);
+});
+
+test('liveRunRefusal allows no record, an ended run, a dead pid or a null pid', () => {
+  const alive = (): boolean => true;
+  assert.equal(liveRunRefusal(T, null, alive), null);
+  assert.equal(liveRunRefusal(T, { task_id: T, ended: '2026-12-27T00:00:00Z', pid: 1, launched_by: 'plugin' }, alive), null);
+  assert.equal(liveRunRefusal(T, { task_id: T, ended: null, pid: 7, launched_by: 'dispatcher' }, () => false), null);
+  assert.equal(liveRunRefusal(T, { task_id: T, ended: null, pid: null, launched_by: 'plugin' }, alive), null);
+});
+
+test('liveRunRefusal ignores another task that shares the file name prefix', () => {
+  const other = 'a5aa2b50-0000-0000-0000-000000000000';
+  assert.equal(liveRunRefusal(T, { task_id: other, ended: null, pid: 1, launched_by: 'plugin' }, () => true), null);
+});
+
+test('pidAlive: this process is alive, an unused pid is not', () => {
+  assert.equal(pidAlive(process.pid), true);
+  assert.equal(pidAlive(2 ** 22 + 1), false);
 });
 
 // ── startEnv ────────────────────────────────────────────────────────────────
