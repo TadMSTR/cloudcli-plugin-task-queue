@@ -20,6 +20,7 @@ import { evaluateUpgrade, allowedOrigins } from './ws-guard.ts';
 import { resolveAllowedPath } from './path-guard.ts';
 import { SharedRead, invalidatingWrite } from './shared-read.ts';
 import { WATCH_DEBOUNCE_MS } from './refresh-rules.ts';
+import { readPage, queryInt } from './paging.ts';
 import type { DeadLetter, HeadlessRun, HeadlessRunDetail } from './types.ts';
 import { toDeadLetter } from './dead-letters.ts';
 import { isTerminal } from './vocabulary.ts';
@@ -164,30 +165,46 @@ interface TaskPage {
   tasks: Task[];
   /** How many records matched, which may exceed tasks.length. */
   count: number;
-  /** True when the API's page limit cut records off. Rendered, never hidden. */
+  /** True when records remain past this page. Rendered, never hidden. */
   truncated: boolean;
+  /**
+   * Set when an `offset` was asked for and the API predates it (task-queue-mcp < 0.22.0):
+   * these rows are page 1, whatever offset was asked for. See paging.ts.
+   */
+  offsetUnsupported?: boolean;
 }
 
 /**
- * One page of tasks from GET /tasks, at the API's page ceiling.
+ * One page of tasks from GET /tasks: at the API's page ceiling unless `limit` is given, from
+ * `offset` when it is.
  *
  * The API applies the queue's own rules: open work is listed however old it is, finished
  * work ages out at its ttl_days, and dead letters are excluded unless asked for. Before
  * v0.11.0 this function globbed the queue directory and applied none of them.
+ *
+ * An `offset` an old API refuses is dropped and the page marked `offsetUnsupported`
+ * (readPage in paging.ts).
  */
 async function listTasks(
   filters: { target_agent?: string; status?: string; task_type?: string; include_dead_letters?: boolean } = {},
+  paging: { limit?: number; offset?: number } = {},
 ): Promise<TaskPage> {
-  const result = await queueGet(tasksQuery({ ...filters, limit: LIST_PAGE_MAX }), apiOpts());
+  const { result, offsetUnsupported } = await readPage(
+    (params) => queueGet(tasksQuery({ ...filters, ...params }), apiOpts()),
+    { limit: paging.limit ?? LIST_PAGE_MAX, offset: paging.offset },
+  );
   if (result.status !== 200) throw new QueueReadError(502, apiErrorMessage(result));
   const data = result.data as Partial<TaskPage>;
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
-  const page = {
+  const page: TaskPage = {
     tasks,
     count: typeof data.count === 'number' ? data.count : tasks.length,
     truncated: data.truncated === true,
+    ...(offsetUnsupported ? { offsetUnsupported: true } : {}),
   };
-  if (page.truncated) {
+  // Only an unpaged read is "truncated" in the sense worth logging: a paged one is cut by
+  // design, and its next page is a click away.
+  if (page.truncated && paging.offset === undefined) {
     process.stderr.write(
       `[task-queue] task list truncated: ${page.tasks.length} of ${page.count} matching records returned\n`,
     );
@@ -838,12 +855,21 @@ const server = http.createServer(async (req, res) => {
       if (agent) filters.target_agent = agent;
       if (status) filters.status = status;
       if (taskType) filters.task_type = taskType;
+      const limit = queryInt(url.searchParams.get('limit'), 1, LIST_PAGE_MAX);
+      const offset = queryInt(url.searchParams.get('offset'), 0, Number.MAX_SAFE_INTEGER);
+      if (limit === null || offset === null) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: `limit must be 1-${LIST_PAGE_MAX} and offset 0 or more` }));
+        return;
+      }
 
-      // The UI's own list read has no filters, and shares its upstream read with the
-      // concurrent /headless-runs request. A filtered call is its own query.
-      const page = Object.keys(filters).length === 0
+      // An unfiltered, unpaged read shares its upstream read with a concurrent
+      // /headless-runs request. Everything else is its own query: the tab's own list
+      // reads (the Open and Recent sections, a filtered page) always carry a filter or a
+      // page since v0.15.0.
+      const page = Object.keys(filters).length === 0 && limit === undefined && offset === undefined
         ? await unfilteredList.get()
-        : await listTasks(filters);
+        : await listTasks(filters, { limit, offset });
       res.end(JSON.stringify(page));
       return;
     }

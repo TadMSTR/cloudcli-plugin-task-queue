@@ -7,15 +7,42 @@ import { renderDeadLetters } from './panels/dead-letters.ts';
 import { createWsClient, WsClient } from './panels/ws-client.ts';
 import { Latest, coveredByRefresh } from './refresh-rules.ts';
 import { startPrompt } from './start-prompt.ts';
+import { tasksQuery } from './control-api.ts';
+import {
+  RECENT_PAGE_SIZE,
+  OPEN_STATUSES,
+  FINISHED_STATUSES,
+  clampPage,
+  isFlatList,
+  pageCount,
+  pageOffset,
+  serverFilters,
+} from './paging.ts';
+import { loadViewState, saveViewState, sessionStore, type ViewState } from './view-state.ts';
 
 // ── State ──────────────────────────────────────────────────────────────
 
+/** A list read's answer, from the plugin backend's /tasks route. */
+interface TaskPage {
+  tasks?: Task[];
+  count?: number;
+  truncated?: boolean;
+  offsetUnsupported?: boolean;
+}
+
 interface AppState {
-  tasks: Task[];
-  /** Records the API matched, which exceeds tasks.length when it truncated. */
-  taskCount: number;
-  /** The API's page limit cut the list. Rendered in the header, never hidden. */
-  tasksTruncated: boolean;
+  /** Every non-terminal task (the Open section), or empty under a server-side filter. */
+  openTasks: Task[];
+  /** The open read hit the API's page ceiling. Rendered, never hidden. */
+  openTruncated: boolean;
+  /** One page: of the Recent section, or of the flat filtered list. See paging.ts. */
+  pageTasks: Task[];
+  /** How many records the paged query matched in all. */
+  pageTotal: number;
+  /** 0-based page number. Kept in the saved view. */
+  page: number;
+  /** The API predates `offset`, so the page is page 1 whatever was asked for. */
+  offsetUnsupported: boolean;
   selectedTaskId: string | null;
   selectedTask: Task | null;
   contextPreviews: Map<string, string>;
@@ -31,32 +58,62 @@ interface AppState {
   deadLettersTruncated: boolean;
   /** Collapsed by default — the healthy count is zero. */
   deadLettersExpanded: boolean;
+  /** The scroll container's offset per view, kept across tab switches (view-state.ts). */
+  scroll: { list: number; detail: number };
 }
+
+type View = 'list' | 'detail';
 
 // ── Mount ──────────────────────────────────────────────────────────────
 
 export function mount(container: HTMLElement, api: PluginAPI): void {
   injectGlobalStyles();
 
+  // The view this tab had before CloudCLI unmounted it, if the browser tab kept one. Ids and
+  // settings only: a restored selection is re-read through the API below, never rendered
+  // from storage. See view-state.ts.
+  const store = sessionStore();
+  const saved = loadViewState(store);
+
   const state: AppState = {
-    tasks: [],
-    taskCount: 0,
-    tasksTruncated: false,
+    openTasks: [],
+    openTruncated: false,
+    pageTasks: [],
+    pageTotal: 0,
+    page: saved.page,
+    offsetUnsupported: false,
     selectedTaskId: null,
     selectedTask: null,
     contextPreviews: new Map(),
     loading: true,
     error: null,
     wsConnected: false,
-    filters: { agent: '', status: '', taskType: '', mode: '' },
+    filters: saved.filters,
     headlessRuns: [],
     selectedRunId: null,
     selectedRun: null,
-    runAgentFilter: '',
+    runAgentFilter: saved.runAgentFilter,
     deadLetters: [],
     deadLettersTruncated: false,
-    deadLettersExpanded: false,
+    deadLettersExpanded: saved.deadLettersExpanded,
+    scroll: { ...saved.scroll },
   };
+
+  function viewState(): ViewState {
+    return {
+      selectedTaskId: state.selectedTaskId,
+      selectedRunId: state.selectedRunId,
+      filters: state.filters,
+      runAgentFilter: state.runAgentFilter,
+      page: state.page,
+      scroll: state.scroll,
+      deadLettersExpanded: state.deadLettersExpanded,
+    };
+  }
+
+  function saveView(): void {
+    saveViewState(store, viewState());
+  }
 
   let wsClient: WsClient | null = null;
   let unsubCtx: (() => void) | null = null;
@@ -109,13 +166,28 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // A failed refresh covers nothing: its error stays on screen until something re-reads.
   let lastGoodLoadStartedAt = -Infinity;
 
+  /** A GET for the backend's /tasks route, as api.rpc takes it (no leading slash). */
+  function tasksRoute(params: Record<string, string | number | undefined>): string {
+    return tasksQuery(params).slice(1);
+  }
+
   async function loadTasks(): Promise<void> {
     const isLatest = listLoads.begin();
     const startedAt = performance.now();
-    // Reads only, in parallel. The backend answers /tasks and /headless-runs from ONE
-    // upstream GET /tasks when they arrive together (see shared-read.ts).
-    const [tasks, runs, dead] = await Promise.allSettled([
-      api.rpc('GET', 'tasks') as Promise<{ tasks: Task[]; count?: number; truncated?: boolean }>,
+    // Open + Recent, or one flat page under a server-side filter (paging.ts).
+    const flat = isFlatList(state.filters);
+    const requestedPage = state.page;
+    const pageRoute = tasksRoute({
+      ...serverFilters(state.filters),
+      ...(flat ? {} : { status: FINISHED_STATUSES }),
+      limit: RECENT_PAGE_SIZE,
+      offset: pageOffset(requestedPage),
+    });
+    // Reads only, in parallel. The backend answers /headless-runs from its own shared
+    // upstream read (see shared-read.ts); the two list reads here are their own queries.
+    const [open, paged, runs, dead] = await Promise.allSettled([
+      flat ? Promise.resolve(null) : api.rpc('GET', tasksRoute({ status: OPEN_STATUSES })) as Promise<TaskPage>,
+      api.rpc('GET', pageRoute) as Promise<TaskPage>,
       // Loaded UNFILTERED. The agent filter is applied for display in the panel, so it
       // costs no round trip and — more importantly — runForTask() can still find a task's
       // run while the section is filtered to a different agent. The route's ?agent=
@@ -129,14 +201,29 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     ]);
     if (!isLatest()) return;
 
-    if (tasks.status === 'fulfilled') {
-      state.tasks = tasks.value.tasks ?? [];
-      state.taskCount = tasks.value.count ?? state.tasks.length;
-      state.tasksTruncated = tasks.value.truncated === true;
+    if (open.status === 'fulfilled' && paged.status === 'fulfilled') {
+      state.openTasks = open.value?.tasks ?? [];
+      state.openTruncated = open.value?.truncated === true;
+      state.pageTasks = paged.value.tasks ?? [];
+      state.pageTotal = paged.value.count ?? state.pageTasks.length;
+      state.offsetUnsupported = paged.value.offsetUnsupported === true;
       state.error = null;
       lastGoodLoadStartedAt = Math.max(lastGoodLoadStartedAt, startedAt);
+      if (state.offsetUnsupported) {
+        // The rows are page 1, whatever was asked for. Say so rather than label them page N.
+        state.page = 0;
+      } else {
+        // A list that shrank under the page (or a stale saved page) moves to its last page.
+        const fitted = clampPage(requestedPage, state.pageTotal);
+        if (fitted !== requestedPage) {
+          state.page = fitted;
+          loadTasks();
+          return;
+        }
+      }
     } else {
-      state.error = (tasks.reason as Error).message;
+      const failed = [open, paged].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      state.error = (failed?.reason as Error).message;
     }
     // Runs refresh on the same cadence as the task list rather than on their own timer.
     // There is nothing to stream: `claude -p` writes its final message on exit, so a run
@@ -154,14 +241,15 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     render(api.context);
   }
 
-  async function loadRunDetail(id: string): Promise<void> {
+  /** `restoring`: a run from the saved view. One that is gone closes quietly. */
+  async function loadRunDetail(id: string, restoring = false): Promise<void> {
     try {
       state.selectedRun = await api.rpc('GET', `headless-runs/${id}`) as HeadlessRunDetail;
-      state.error = null;
+      if (!restoring) state.error = null;
     } catch (err) {
       state.selectedRunId = null;
       state.selectedRun = null;
-      state.error = (err as Error).message;
+      if (!restoring) state.error = (err as Error).message;
     }
     render(api.context);
   }
@@ -227,7 +315,12 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // selection: the operator has moved on, and the answer is for a task not on screen.
   const detailLoads = new Latest();
 
-  async function loadTaskDetail(taskId: string): Promise<void> {
+  /**
+   * `restoring`: a task from the saved view. One that no longer exists (archived, or the
+   * stored id was never real) returns to the list with no error: the operator did not ask
+   * for it in this session, so a failure to show it is not news.
+   */
+  async function loadTaskDetail(taskId: string, restoring = false): Promise<void> {
     const isLatest = detailLoads.begin();
     const current = (): boolean => isLatest() && state.selectedTaskId === taskId;
     try {
@@ -242,7 +335,12 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       }
     } catch (err) {
       if (!current()) return;
-      state.error = (err as Error).message;
+      if (restoring) {
+        state.selectedTaskId = null;
+        state.selectedTask = null;
+      } else {
+        state.error = (err as Error).message;
+      }
     }
     render(api.context);
   }
@@ -401,12 +499,67 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
   // ── Render ────────────────────────────────────────────────────────
 
+  // ── Scroll, kept per view ────────────────────────────────────────
+  //
+  // root is the scroll container for both views, and render() rebuilds its content. The
+  // view whose offset root currently shows is `shownView`; null while nothing scrollable
+  // is on screen (Loading...). A re-render of the same view keeps the offset it had; a
+  // switch of view, or the first render with content after mount, restores that view's
+  // saved offset one frame later, once the content has laid out (restoring before the data
+  // arrives restores to 0).
+  let shownView: View | null = null;
+  let restoringScroll = false;
+  let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function currentView(): View {
+    return state.selectedTaskId && state.selectedTask ? 'detail' : 'list';
+  }
+
+  /** Record root's offset for the view it shows, unless a restore is still pending. */
+  function captureScroll(): void {
+    if (shownView !== null && !restoringScroll) state.scroll[shownView] = root.scrollTop;
+  }
+
+  root.addEventListener('scroll', () => {
+    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(() => {
+      scrollSaveTimer = null;
+      captureScroll();
+      saveView();
+    }, 250);
+  });
+
   function render(ctx: PluginContext): void {
     const c = themeColors(ctx.theme === 'dark');
+    const view = currentView();
+    captureScroll();
+    const keepTop = view === shownView ? root.scrollTop : null;
     root.style.background = c.bg;
     root.style.color = c.text;
     root.innerHTML = '';
+    renderContent(ctx, c);
 
+    // Loading... replaces either view, so neither has an offset worth keeping then.
+    const hasContent = !state.loading;
+    if (!hasContent) {
+      shownView = null;
+    } else if (keepTop !== null) {
+      // Same view, rebuilt: put it back where it was, synchronously, so no scroll event
+      // ever sees the momentary 0.
+      root.scrollTop = keepTop;
+    } else {
+      shownView = view;
+      const target = state.scroll[view];
+      restoringScroll = true;
+      requestAnimationFrame(() => {
+        root.scrollTop = target;
+        restoringScroll = false;
+      });
+    }
+    saveView();
+  }
+
+  function renderContent(ctx: PluginContext, c: ThemeColors): void {
     // Header
     renderHeader(root, c);
 
@@ -453,16 +606,35 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       const listContainer = document.createElement('div');
       root.appendChild(listContainer);
 
+      const flat = isFlatList(state.filters);
       renderTaskList(listContainer, {
-        tasks: state.tasks,
         colors: c,
+        open: flat ? null : state.openTasks,
+        openTruncated: state.openTruncated,
+        page: state.pageTasks,
+        pageTotal: state.pageTotal,
+        pageIndex: state.page,
+        pages: pageCount(state.pageTotal),
+        offsetUnsupported: state.offsetUnsupported,
+        onPage: (page) => {
+          state.page = clampPage(page, state.pageTotal);
+          loadTasks();
+        },
         filters: state.filters,
         onFilterChange: (f) => {
+          const requery = JSON.stringify(serverFilters(f)) !== JSON.stringify(serverFilters(state.filters));
           state.filters = f;
+          // The mode filter narrows rows already read; the others change the query.
+          if (requery) {
+            state.page = 0;
+            loadTasks();
+          }
           render(ctx);
         },
         onSelect: (taskId) => {
           state.selectedTaskId = taskId;
+          // A different task opens at its top.
+          state.scroll.detail = 0;
           loadTaskDetail(taskId);
         },
         onApprove: handleApprove,
@@ -523,9 +695,13 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
     header.innerHTML = `
       <span style="font-size:14px;font-weight:600;color:${c.accent}">Task Queue</span>
-      <span style="color:${c.muted};font-size:11px">${state.tasks.length} tasks</span>
-      ${state.tasksTruncated
-        ? `<span style="color:${c.error};font-size:11px" title="The task-queue API returns at most one page. Records past it are not shown.">truncated: showing ${state.tasks.length} of ${state.taskCount}</span>`
+      <span style="color:${c.muted};font-size:11px">${
+        isFlatList(state.filters)
+          ? `${state.pageTotal} matching`
+          : `${state.openTasks.length} open, ${state.pageTotal} finished`
+      }</span>
+      ${state.openTruncated
+        ? `<span style="color:${c.error};font-size:11px" title="The task-queue API returns at most one page. Open records past it are not shown.">open list truncated</span>`
         : ''}
       <span style="margin-left:auto;display:flex;align-items:center;gap:6px">
         <span id="tq-ws-dot" style="display:inline-block;width:6px;height:6px;border-radius:50%"></span>
@@ -580,9 +756,24 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // ── Initial load ──────────────────────────────────────────────────
 
   loadTasks();
+  // Re-open what was open when CloudCLI last unmounted the tab, through the normal read
+  // path. Whatever no longer exists closes quietly (see loadTaskDetail).
+  if (saved.selectedTaskId) {
+    state.selectedTaskId = saved.selectedTaskId;
+    loadTaskDetail(saved.selectedTaskId, true);
+  }
+  if (saved.selectedRunId) {
+    state.selectedRunId = saved.selectedRunId;
+    loadRunDetail(saved.selectedRunId, true);
+  }
 
   // Store cleanup ref
   (container as unknown as { _tqCleanup: () => void })._tqCleanup = () => {
+    // Save first, before anything is torn down: CloudCLI calls unmount() on every switch
+    // to a chat, and this is the last moment root still holds the scroll offset.
+    captureScroll();
+    saveView();
+    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
     if (wsClient) wsClient.close();
     if (unsubCtx) unsubCtx();
     if (refreshTimer) clearTimeout(refreshTimer);
