@@ -4,8 +4,10 @@ import test from 'node:test';
 import {
   VIEW_STATE_KEY,
   defaultViewState,
+  isResetState,
   loadViewState,
   parseViewState,
+  resetViewState,
   saveViewState,
   serialiseViewState,
   type ViewState,
@@ -22,6 +24,7 @@ const FULL: ViewState = {
   scroll: { list: 1234.5, detail: 80 },
   deadLettersExpanded: true,
   seenAgents: ['developer', 'security', 'writer'],
+  showFinished: true,
 };
 
 function stored(over: Record<string, unknown>): string {
@@ -120,6 +123,62 @@ test('seenAgents inspects at most MAX_SEEN_AGENTS * 4 stored entries', () => {
 test('a 0.15.0 view (no seenAgents) parses its other fields, with seenAgents empty', () => {
   const { seenAgents: _s, ...old } = JSON.parse(serialiseViewState(FULL));
   assert.deepEqual(parseViewState(JSON.stringify(old)), { ...FULL, seenAgents: [] });
+});
+
+test('showFinished defaults to off', () => {
+  assert.equal(defaultViewState().showFinished, false);
+});
+
+test('showFinished is true only for a literal true', () => {
+  for (const bad of ['true', 1, null, {}, [], 'yes']) {
+    assert.equal(parseViewState(stored({ showFinished: bad })).showFinished, false, JSON.stringify(bad));
+  }
+  assert.equal(parseViewState(stored({ showFinished: true })).showFinished, true);
+  assert.equal(parseViewState(stored({ showFinished: false })).showFinished, false);
+});
+
+test('a 0.15.1 view (no showFinished) parses its other fields, with showFinished off', () => {
+  const { showFinished: _f, ...old } = JSON.parse(serialiseViewState(FULL));
+  assert.deepEqual(parseViewState(JSON.stringify(old)), { ...FULL, showFinished: false });
+});
+
+test('resetViewState clears the view and keeps seenAgents and deadLettersExpanded', () => {
+  const r = resetViewState(FULL);
+  assert.deepEqual(r, {
+    ...defaultViewState(),
+    seenAgents: FULL.seenAgents,
+    deadLettersExpanded: true,
+  });
+  // Each cleared field, named, so a field added later without a reset decision shows up here.
+  assert.equal(r.selectedTaskId, null);
+  assert.equal(r.selectedRunId, null);
+  assert.deepEqual(r.filters, { agent: '', status: '', taskType: '', mode: '' });
+  assert.equal(r.runAgentFilter, '');
+  assert.equal(r.page, 0);
+  assert.deepEqual(r.scroll, { list: 0, detail: 0 });
+  assert.equal(r.showFinished, false);
+  // A copy, not the caller's array.
+  assert.notEqual(r.seenAgents, FULL.seenAgents);
+  assert.equal(resetViewState({ ...FULL, deadLettersExpanded: false }).deadLettersExpanded, false);
+});
+
+test('isResetState: true at the reset view, false when any reset field differs', () => {
+  assert.equal(isResetState(defaultViewState()), true);
+  assert.equal(isResetState(resetViewState(FULL)), true, 'seenAgents and deadLettersExpanded do not count');
+  assert.equal(isResetState(FULL), false);
+  const base = resetViewState(FULL);
+  const changed: ViewState[] = [
+    { ...base, selectedTaskId: 'abc' },
+    { ...base, selectedRunId: 'writer-1' },
+    { ...base, filters: { ...base.filters, agent: 'writer' } },
+    { ...base, filters: { ...base.filters, mode: 'auto' } },
+    { ...base, runAgentFilter: 'writer' },
+    { ...base, page: 1 },
+    { ...base, scroll: { list: 10, detail: 0 } },
+    { ...base, scroll: { list: 0, detail: 10 } },
+    { ...base, showFinished: true },
+  ];
+  for (const v of changed) assert.equal(isResetState(v), false, JSON.stringify(v));
 });
 
 test('a broken store never throws: load gives the default, save gives up quietly', () => {

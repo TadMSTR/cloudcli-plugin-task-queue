@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import url from 'node:url';
 
-import { Latest, coveredByRefresh, WATCH_DEBOUNCE_MS } from '../refresh-rules.ts';
+import { Latest, coveredByRefresh, refreshScope, WATCH_DEBOUNCE_MS, type RefreshTrigger } from '../refresh-rules.ts';
 
 test('a stale out-of-order response does not overwrite newer state', async () => {
   // The shape of index.ts's loadTasks: begin, await the reads, apply only if still latest.
@@ -81,4 +81,76 @@ test('retire() makes every pending and later load stale', () => {
   loads.retire();
   assert.equal(pending(), false);
   assert.equal(loads.begin()(), false);
+});
+
+// 0.16.0 (#1897 (id 1980)): a change of view re-reads the list only.
+test('refreshScope: view changes read the list only; queue changes read everything', () => {
+  const table: Record<RefreshTrigger, 'list' | 'all'> = {
+    filter: 'list',
+    page: 'list',
+    'show-finished': 'list',
+    reset: 'list',
+    mount: 'all',
+    'refresh-button': 'all',
+    watcher: 'all',
+    mutation: 'all',
+  };
+  for (const [trigger, scope] of Object.entries(table)) {
+    assert.equal(refreshScope(trigger as RefreshTrigger), scope, trigger);
+  }
+});
+
+const readSrc = (rel: string) =>
+  fs.readFileSync(url.fileURLToPath(new URL(rel, import.meta.url)), 'utf-8');
+
+/** The source of `async function <name>(` up to the next function at the same indent. */
+function fnBody(src: string, name: string): string {
+  const start = src.indexOf(`  async function ${name}(`);
+  assert.ok(start >= 0, `${name} not found in index.ts`);
+  const rest = src.slice(start + 1);
+  const next = rest.search(/\n {2}(async )?function /);
+  return next < 0 ? rest : rest.slice(0, next);
+}
+
+test('a list-only load makes no headless-runs or dead-letters request', () => {
+  const index = readSrc('../index.ts');
+  const list = fnBody(index, 'loadList');
+  assert.doesNotMatch(list, /headless-runs|dead-letters/);
+  assert.doesNotMatch(list, /loadSecondary/);
+  // The control: the secondary load does make both reads, so the pattern can match.
+  const secondary = fnBody(index, 'loadSecondary');
+  assert.match(secondary, /'headless-runs'/);
+  assert.match(secondary, /'dead-letters'/);
+  // And refresh() makes the secondary read only for the 'all' scope.
+  assert.match(index, /if \(refreshScope\(trigger\) === 'list'\) return loadList\(\);\s*return Promise\.all\(\[loadList\(\), loadSecondary\(\)\]\)/);
+});
+
+test('every load goes through refresh(), with the trigger the table expects', () => {
+  const index = readSrc('../index.ts');
+  // Direct calls: refresh() itself, and loadList()'s own re-read after a page clamp.
+  const code = index.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  const direct = [...code.matchAll(/(?<!function )\b(loadList|loadSecondary)\(\)/g)].length;
+  assert.equal(direct, 4, 'refresh(): loadList twice and loadSecondary once; the clamp re-read once');
+  assert.match(fnBody(index, 'loadList'), /state\.page = fitted;\s*loadList\(\);/);
+  assert.doesNotMatch(index, /\bloadTasks\(/);
+  for (const [site, trigger] of [
+    [/state\.page = 0;\s*refresh\('filter'\);/, 'filter'],
+    [/state\.page = clampPage\(page, state\.pageTotal\);\s*refresh\('page'\);/, 'page'],
+    [/state\.showFinished = on;\s*state\.page = 0;\s*refresh\('show-finished'\);/, 'show-finished'],
+    [/root\.scrollTop = 0;\s*refresh\('reset'\);/, 'reset'],
+    [/coveredByRefresh\(lastGoodLoadStartedAt, eventAt\)\) return;\s*refresh\('watcher'\);/, 'watcher'],
+    [/refresh\('mutation'\),/, 'mutation'],
+    [/refresh\('refresh-button'\);/, 'refresh-button'],
+    [/refresh\('mount'\);\s*loadRoster\(\);/, 'mount'],
+  ] as const) {
+    assert.match(index, site, trigger);
+  }
+});
+
+test('the secondary reads have their own Latest, retired at unmount', () => {
+  const index = readSrc('../index.ts');
+  assert.match(index, /const secondaryLoads = new Latest\(\);/);
+  assert.match(fnBody(index, 'loadSecondary'), /const isLatest = secondaryLoads\.begin\(\);/);
+  assert.doesNotMatch(fnBody(index, 'loadList'), /secondaryLoads/);
+  assert.match(index, /secondaryLoads\.retire\(\);/);
 });

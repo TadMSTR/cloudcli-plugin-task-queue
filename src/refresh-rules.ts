@@ -54,3 +54,41 @@ export function coveredByRefresh(
 ): boolean {
   return lastLoadStartedAt >= eventAt - watchDebounceMs;
 }
+
+/**
+ * What prompted a refresh. index.ts routes every load through refreshScope(), so the table
+ * below is the only place that decides which reads a trigger makes (0.16.0, #1897 (id 1980)).
+ */
+export type RefreshTrigger =
+  | 'mount'
+  | 'refresh-button'
+  | 'watcher'
+  | 'mutation'
+  | 'filter'
+  | 'page'
+  | 'show-finished'
+  | 'reset';
+
+/**
+ * `list`: the task-list reads only. `all`: those plus headless runs and dead letters.
+ *
+ * Headless runs and dead letters don't depend on the list's filters, page or checkbox (the
+ * runs panel filters on its own agent filter, client side, and runForTask() needs the
+ * unfiltered runs), so re-reading them on a view change was wasted work: on 2026-12-28 each
+ * of those reads parsed the whole queue upstream. Anything that can mean the queue changed
+ * still reads everything.
+ */
+export function refreshScope(trigger: RefreshTrigger): 'list' | 'all' {
+  switch (trigger) {
+    case 'filter':
+    case 'page':
+    case 'show-finished':
+    case 'reset':
+      return 'list';
+    case 'mount':
+    case 'refresh-button':
+    case 'watcher':
+    case 'mutation':
+      return 'all';
+  }
+}

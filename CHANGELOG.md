@@ -2,6 +2,47 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.16.0] - 2026-12-28
+
+Build `task-queue-plugin-view-controls-2026-12`, #1897 (id 1980). Three changes to the
+Task Queue tab's list, from operator feedback on 0.15.1. No new route, and no new data
+leaves the backend: only which existing reads run, and when, changes.
+
+### Added
+
+- **Reset** at the end of the filter bar. It clears the filters, the page, the selected task
+  and run, the runs panel's agent filter, both scroll offsets and Show finished, and shows
+  the list at its top. It keeps `seenAgents` (clearing it would bring back #1889 (id 1972))
+  and whether the dead-letters section is open. Disabled when the view is already at that
+  state (`resetViewState()` and `isResetState()` in `src/view-state.ts`).
+- **Show finished**, a checkbox beside it, **off by default** and kept in the view state
+  (`showFinished`, no version bump: a 0.15.x view parses with it off). Off, no finished task
+  is read: the unfiltered list reads the Open section only and shows no Recent section, and
+  an agent or type filter reads its page with the open statuses. An explicit status filter
+  always wins, and the checkbox is disabled while one is set (`listQuery()` in
+  `src/paging.ts`).
+
+### Changed
+
+- **A filter change re-reads only the task list.** So do a page change, the checkbox and
+  Reset. Headless runs and dead letters are re-read on the first load, by ↻, after an action
+  and on a watcher event (`refreshScope()` in `src/refresh-rules.ts`). They have their own
+  last-started-wins guard, so a list-only load never cancels them. A watcher event that a
+  list-only load already covered is skipped, so those two sections can lag one event behind
+  until the next full refresh: accepted, since they don't depend on the list's view.
+  Measured 2026-12-28, each of those reads parsed the whole queue upstream; a filter change
+  in the unfiltered view went from three full-queue parses to one.
+
+### Tests
+
+- View state: `showFinished` round-trips, rejects non-booleans, defaults off for a 0.15.1
+  view; `resetViewState` clears each field and keeps the two it should; `isResetState`.
+- `listQuery`: each row of the checkbox table, the status-filter override, the mode filter
+  never reaching the query, and no terminal status read with the box off.
+- `refreshScope`'s table, and source pins on `index.ts`: the list load makes no
+  `headless-runs` or `dead-letters` request, every load goes through `refresh()` with the
+  expected trigger, and the secondary reads have their own `Latest`.
+
 ## [0.15.1] - 2026-12-27
 
 Build `task-queue-plugin-agent-filter-2026-12`, #1889 (id 1972). One fix, and one new

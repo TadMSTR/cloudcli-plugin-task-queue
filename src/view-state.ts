@@ -51,6 +51,12 @@ export interface ViewState {
    * parses with this empty.
    */
   seenAgents: string[];
+  /**
+   * Whether the list reads and shows finished (terminal) tasks. Off by default: most of the
+   * queue is completed records nobody needs to see routinely (#1897 (id 1980)). Added in
+   * 0.16.0 without a VERSION bump, like seenAgents: a 0.15.x view parses with this off.
+   */
+  showFinished: boolean;
 }
 
 export function defaultViewState(): ViewState {
@@ -63,7 +69,27 @@ export function defaultViewState(): ViewState {
     scroll: { list: 0, detail: 0 },
     deadLettersExpanded: false,
     seenAgents: [],
+    showFinished: false,
   };
+}
+
+/**
+ * The view the Reset button returns to: the default view, except for what is knowledge or
+ * preference rather than view. `seenAgents` keeps the Agent dropdown full (clearing it
+ * would bring back #1889 (id 1972) for the rest of the tab's session), and
+ * `deadLettersExpanded` is a section preference, not a filter.
+ */
+export function resetViewState(current: ViewState): ViewState {
+  return {
+    ...defaultViewState(),
+    seenAgents: [...current.seenAgents],
+    deadLettersExpanded: current.deadLettersExpanded,
+  };
+}
+
+/** True when Reset would change nothing, so the button can be disabled. */
+export function isResetState(current: ViewState): boolean {
+  return serialiseViewState(current) === serialiseViewState(resetViewState(current));
 }
 
 function id(v: unknown): string | null {
@@ -125,6 +151,7 @@ export function parseViewState(raw: string | null): ViewState {
   out.scroll = { list: offset(s.list), detail: offset(s.detail) };
   out.deadLettersExpanded = r.deadLettersExpanded === true;
   out.seenAgents = agents(r.seenAgents);
+  out.showFinished = r.showFinished === true;
   return out;
 }
 
@@ -139,6 +166,7 @@ export function serialiseViewState(state: ViewState): string {
     scroll: state.scroll,
     deadLettersExpanded: state.deadLettersExpanded,
     seenAgents: state.seenAgents,
+    showFinished: state.showFinished,
   });
 }
 

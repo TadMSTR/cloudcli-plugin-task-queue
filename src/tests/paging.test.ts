@@ -7,12 +7,14 @@ import {
   FINISHED_STATUSES,
   clampPage,
   isFlatList,
+  listQuery,
   offsetUnsupported,
   pageCount,
   pageOffset,
   queryInt,
   readPage,
   serverFilters,
+  showFinishedOverridden,
 } from '../paging.ts';
 import { tasksQuery, type ControlApiResult } from '../control-api.ts';
 
@@ -85,6 +87,72 @@ test('only agent, status and type are server-side filters; mode is not', () => {
   );
   for (const f of [{ agent: 'writer' }, { status: 'approved' }, { taskType: 'build' }]) {
     assert.equal(isFlatList({ ...NONE, ...f }), true, JSON.stringify(f));
+  }
+});
+
+test('listQuery, unfiltered: finished off reads Open only, with no Recent read', () => {
+  assert.deepEqual(listQuery(NONE, false, 0), { readOpen: true, page: null });
+  assert.deepEqual(listQuery(NONE, false, 4), { readOpen: true, page: null }, 'the page is irrelevant');
+});
+
+test('listQuery, unfiltered: finished on reads Open plus a page of Recent', () => {
+  assert.deepEqual(listQuery(NONE, true, 2), {
+    readOpen: true,
+    page: { status: FINISHED_STATUSES, limit: RECENT_PAGE_SIZE, offset: 100 },
+  });
+});
+
+test('listQuery, flat: finished off reads the page under the open statuses', () => {
+  assert.deepEqual(listQuery({ ...NONE, agent: 'writer' }, false, 0), {
+    readOpen: false,
+    page: { agent: 'writer', status: OPEN_STATUSES, limit: RECENT_PAGE_SIZE, offset: 0 },
+  });
+  assert.deepEqual(listQuery({ ...NONE, taskType: 'build' }, false, 1), {
+    readOpen: false,
+    page: { type: 'build', status: OPEN_STATUSES, limit: RECENT_PAGE_SIZE, offset: 50 },
+  });
+});
+
+test('listQuery, flat: finished on sends no status parameter', () => {
+  assert.deepEqual(listQuery({ ...NONE, agent: 'writer', taskType: 'docs' }, true, 0), {
+    readOpen: false,
+    page: { agent: 'writer', type: 'docs', limit: RECENT_PAGE_SIZE, offset: 0 },
+  });
+});
+
+test('listQuery: an explicit status filter wins over the checkbox', () => {
+  for (const showFinished of [false, true]) {
+    assert.deepEqual(listQuery({ ...NONE, status: 'completed' }, showFinished, 0), {
+      readOpen: false,
+      page: { status: 'completed', limit: RECENT_PAGE_SIZE, offset: 0 },
+    }, `showFinished=${showFinished}`);
+    assert.deepEqual(listQuery({ ...NONE, agent: 'writer', status: 'approved' }, showFinished, 0).page,
+      { agent: 'writer', status: 'approved', limit: RECENT_PAGE_SIZE, offset: 0 });
+  }
+  assert.equal(showFinishedOverridden({ ...NONE, status: 'completed' }), true);
+  assert.equal(showFinishedOverridden({ ...NONE, agent: 'writer' }), false);
+  assert.equal(showFinishedOverridden(NONE), false);
+});
+
+test('listQuery: the mode filter never reaches the query', () => {
+  for (const showFinished of [false, true]) {
+    for (const base of [NONE, { ...NONE, agent: 'writer' }, { ...NONE, status: 'failed' }]) {
+      assert.deepEqual(
+        listQuery({ ...base, mode: 'auto' }, showFinished, 3),
+        listQuery(base, showFinished, 3),
+        JSON.stringify({ base, showFinished }),
+      );
+    }
+  }
+  // And the open read never takes the mode either: it is the same with or without it.
+  assert.equal(listQuery({ ...NONE, mode: 'auto' }, false, 0).readOpen, true);
+});
+
+test('listQuery: with finished off, no read asks for a terminal status', () => {
+  for (const f of [NONE, { ...NONE, agent: 'writer' }, { ...NONE, taskType: 'build' }]) {
+    const q = listQuery(f, false, 0);
+    const status = q.page?.status;
+    assert.ok(status === undefined || status === OPEN_STATUSES, JSON.stringify(q));
   }
 });
 

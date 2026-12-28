@@ -19,6 +19,13 @@
 // workflow_mode parameter), so it narrows the rows already read rather than changing the
 // query.
 //
+// SHOW FINISHED (0.16.0, #1897 (id 1980))
+//
+// Most of the queue is finished records. With "Show finished" off (the default), the list
+// reads none: unfiltered, only the Open section is read and Recent isn't shown; under an
+// agent or type filter, the flat page is read with the open statuses only. An explicit
+// status filter always wins over the checkbox. See listQuery().
+//
 // OLD SERVERS
 //
 // `offset` arrived in task-queue-mcp 0.22.0. Before that, GET /tasks refuses any unknown
@@ -67,6 +74,45 @@ export function serverFilters(f: TaskFilters): { agent?: string; status?: string
 /** True when the list is one flat filtered list rather than Open + Recent. */
 export function isFlatList(f: TaskFilters): boolean {
   return Object.keys(serverFilters(f)).length > 0;
+}
+
+/** The GET /tasks parameters for one list read, as tasksQuery() takes them. */
+export type ListParams = Record<string, string | number | undefined>;
+
+/**
+ * Which list reads to make, for these filters, the "Show finished" checkbox and a 0-based
+ * page. `readOpen`: read the Open section. `page`: the paged read (Recent, or the flat
+ * list), or null for none, in which case the Recent section isn't shown.
+ *
+ *   unfiltered, finished off   Open only
+ *   unfiltered, finished on    Open + Recent (terminal statuses, paged)
+ *   flat, finished off         the flat page, with status=<open statuses>
+ *   flat, finished on          the flat page, no status parameter
+ *   a status filter set        the flat page under that status, whatever the checkbox says
+ *
+ * The mode filter never reaches the query (see serverFilters).
+ */
+export function listQuery(
+  f: TaskFilters,
+  showFinished: boolean,
+  page: number,
+): { readOpen: boolean; page: ListParams | null } {
+  const paging = { limit: RECENT_PAGE_SIZE, offset: pageOffset(page) };
+  if (!isFlatList(f)) {
+    return {
+      readOpen: true,
+      page: showFinished ? { status: FINISHED_STATUSES, ...paging } : null,
+    };
+  }
+  const server = serverFilters(f);
+  // An explicit status filter is a request for exactly those records.
+  const status = server.status ?? (showFinished ? undefined : OPEN_STATUSES);
+  return { readOpen: false, page: { ...server, ...(status ? { status } : {}), ...paging } };
+}
+
+/** True when the checkbox has no effect: an explicit status filter decides what is read. */
+export function showFinishedOverridden(f: TaskFilters): boolean {
+  return f.status !== '';
 }
 
 /**
