@@ -1,5 +1,5 @@
 // The Agent dropdown's options, as pure code so it has tests (task-queue-plugin-agent-filter-2026-12,
-// #1889 (id 1972)).
+// vikunja#1889).
 //
 // WHY
 //

@@ -2,9 +2,68 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.16.0] - 2026-12-28
+
+Build `task-queue-plugin-view-controls-2026-12`, vikunja#1897. Three changes to the
+Task Queue tab's list, from operator feedback on 0.15.1. No new route, and no new data
+leaves the backend: only which existing reads run, and when, changes.
+
+### Added
+
+- **Reset** at the end of the filter bar. It clears the filters, the page, the selected task
+  and run, the runs panel's agent filter, both scroll offsets and Show finished, and shows
+  the list at its top. It keeps `seenAgents` (clearing it would bring back vikunja#1889)
+  and whether the dead-letters section is open. Disabled when the view is already at that
+  state (`resetViewState()` and `isResetState()` in `src/view-state.ts`).
+- **Show finished**, a checkbox beside it, **off by default** and kept in the view state
+  (`showFinished`, no version bump: a 0.15.x view parses with it off). Off, no finished task
+  is read: the unfiltered list reads the Open section only and shows no Recent section, and
+  an agent or type filter reads its page with the open statuses. An explicit status filter
+  always wins, and the checkbox is disabled while one is set (`listQuery()` in
+  `src/paging.ts`).
+
+### Changed
+
+- **A filter change re-reads only the task list.** So do a page change, the checkbox and
+  Reset. Headless runs and dead letters are re-read on the first load, by ↻, after an action
+  and on a watcher event (`refreshScope()` in `src/refresh-rules.ts`). They have their own
+  last-started-wins guard, so a list-only load never cancels them. The watcher keeps one
+  "already read" mark per read: a list-only load covers the list only, so a watcher event
+  that lands during a filter change still re-reads headless runs and dead letters
+  (`watcherScope()`).
+  Measured 2026-12-28, each of those reads parsed the whole queue upstream; a filter change
+  in the unfiltered view went from three full-queue parses to one.
+
+### Fixed (review before release)
+
+- A list-only load no longer lets a watcher event skip headless runs and dead letters. One
+  shared "already read" mark meant a dead letter that landed while a filter changed stayed
+  off screen until the next uncovered watcher event, which on a quiet queue may not come.
+- The header says when finished tasks are hidden: `N open · finished hidden` unfiltered,
+  `N open matching · finished hidden` under a filter with the box off (`listCountLabel()`).
+- A run's detail read applies only while that run is still selected, as a task's does: a
+  slow read for one run no longer shows under another, and a late failure after Back or
+  Reset puts no error on screen.
+- Ticket references in source comments and this file name the public `vikunja#N` only.
+
+### Tests
+
+- `watcherScope()`'s four cases, and source pins: the watcher goes through it, and the
+  secondary mark advances only when both secondary reads succeeded.
+- `listCountLabel()` for each header case.
+- The run-detail read has its own `Latest`, a selection check after the await, and is
+  retired at unmount.
+- View state: `showFinished` round-trips, rejects non-booleans, defaults off for a 0.15.1
+  view; `resetViewState` clears each field and keeps the two it should; `isResetState`.
+- `listQuery`: each row of the checkbox table, the status-filter override, the mode filter
+  never reaching the query, and no terminal status read with the box off.
+- `refreshScope`'s table, and source pins on `index.ts`: the list load makes no
+  `headless-runs` or `dead-letters` request, every triggered load goes through `refresh()` with the
+  expected trigger, and the secondary reads have their own `Latest`.
+
 ## [0.15.1] - 2026-12-27
 
-Build `task-queue-plugin-agent-filter-2026-12`, #1889 (id 1972). One fix, and one new
+Build `task-queue-plugin-agent-filter-2026-12`, vikunja#1889. One fix, and one new
 read-only route.
 
 ### Fixed
@@ -35,7 +94,7 @@ read-only route.
 
 ## [0.15.0] - 2026-12-27
 
-Build `task-queue-plugin-qol-2026-12`, #1018 (id 1101), #588 (id 671). Quality of life,
+Build `task-queue-plugin-qol-2026-12`, vikunja#1018, vikunja#588. Quality of life,
 and one permission change: a Start now runs its session with permission checks bypassed, as
 the dispatcher does (see Security). Two API changes come with it: `POST /tasks/:id/start`
 answers `409` for a task that isn't `approved` or whose session is still running, and every
@@ -45,8 +104,8 @@ route answers `403` to a non-JSON `POST` or a foreign `Origin`. Pairs with task-
 
 - **Start can run a task.** Both buttons were broken. Auto launched a direct-run agent with
   `--permission-mode default`, so every tool call waited for an approval a headless `-p`
-  session can never get (#588 (id 671)). Review used `--permission-mode plan`, which refuses
-  MCP calls, so the first `get_task` was refused (#1018 (id 1101), seen in
+  session can never get (vikunja#588). Review used `--permission-mode plan`, which refuses
+  MCP calls, so the first `get_task` was refused (vikunja#1018, seen in
   `writer-45bcd640.log` on 2026-12-11). A direct-run Start now uses task-dispatcher's argv,
   `claude -p --dangerously-skip-permissions <prompt>`.
 - **A Start hands the session its workflow mode.** `FORGE_WORKFLOW_MODE` is set in the
@@ -71,12 +130,12 @@ route answers `403` to a non-JSON `POST` or a foreign `Origin`. Pairs with task-
   `sessionStorage` key `cloudcli-plugin-task-queue:view:v1`): selected task and run,
   filters, page, scroll per view, dead-letters toggle. Validated field by field; a restored
   selection is re-read through the API.
-- `server.ts` uses `types.ts`'s `Task` instead of its own looser copy (#569 (id 652)).
+- `server.ts` uses `types.ts`'s `Task` instead of its own looser copy (vikunja#569).
   `types.ts` gains `queue_location`.
 - The `launched_by` list in `run-record.ts` names `dispatcher-return` and
-  `dispatcher-crossagent` (#1737 (id 1820)). Nothing enumerates the values; a test pins
+  `dispatcher-crossagent` (vikunja#1737). Nothing enumerates the values; a test pins
   that both parse and render as written.
-- `launch-policy.ts` no longer says the roster ships "beside the dispatcher" (#549 (id 632)).
+- `launch-policy.ts` no longer says the roster ships "beside the dispatcher" (vikunja#549).
 - The copy fallback box is one at a time and goes at unmount; a read still pending at
   unmount no longer renders or saves the view; a failed page read keeps the page number of
   the rows on screen (CodeRabbit CR-01, CR-02, CR-03).
@@ -111,11 +170,11 @@ route answers `403` to a non-JSON `POST` or a foreign `Origin`. Pairs with task-
   auth of their own, and loopback binding does not stop a DNS-rebound page in the
   operator's browser from reaching them; with Start now launching a working session, that
   matters more. CloudCLI's proxy always sends `127.0.0.1:<port>`.
-- `npm audit --omit=optional`: 0 vulnerabilities; esbuild is 0.28.2 (#1373 (id 1456)).
+- `npm audit --omit=optional`: 0 vulnerabilities; esbuild is 0.28.2 (vikunja#1373).
 
 ## [0.14.0] - 2026-12-16
 
-Programme `fixcheck-lane-2026-12` part 3, #559 (id 642), #1716 (id 1799). Pairs with
+Programme `fixcheck-lane-2026-12` part 3, vikunja#559, vikunja#1716. Pairs with
 task-dispatcher 1.8.0.
 
 ### Changed
@@ -169,7 +228,7 @@ task-dispatcher 1.8.0.
 
 ## [0.13.0] - 2026-11-02
 
-Programme `audit-fixer-2026-11` part 2, Phase 5. #1365 (id 1448).
+Programme `audit-fixer-2026-11` part 2, Phase 5. vikunja#1365.
 
 ### Added
 

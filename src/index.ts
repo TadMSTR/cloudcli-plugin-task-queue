@@ -1,24 +1,31 @@
 import type { PluginAPI, PluginContext, Task, ThemeColors, HeadlessRun, HeadlessRunDetail, DeadLetter } from './types.ts';
-import { themeColors, injectGlobalStyles, MONO } from './panels/styles.ts';
+import { themeColors, injectGlobalStyles, MONO, escHtml } from './panels/styles.ts';
 import { renderTaskList, type TaskFilters } from './panels/task-list.ts';
 import { renderTaskDetail } from './panels/task-detail.ts';
 import { renderHeadlessRuns } from './panels/headless-runs.ts';
 import { renderDeadLetters } from './panels/dead-letters.ts';
 import { createWsClient, WsClient } from './panels/ws-client.ts';
-import { Latest, coveredByRefresh } from './refresh-rules.ts';
+import { Latest, refreshScope, watcherScope, type RefreshTrigger } from './refresh-rules.ts';
 import { startPrompt } from './start-prompt.ts';
 import { tasksQuery } from './control-api.ts';
 import {
-  RECENT_PAGE_SIZE,
   OPEN_STATUSES,
-  FINISHED_STATUSES,
   clampPage,
   isFlatList,
+  listCountLabel,
+  listQuery,
   pageCount,
-  pageOffset,
   serverFilters,
+  showFinishedOverridden,
 } from './paging.ts';
-import { loadViewState, saveViewState, sessionStore, type ViewState } from './view-state.ts';
+import {
+  isResetState,
+  loadViewState,
+  resetViewState,
+  saveViewState,
+  sessionStore,
+  type ViewState,
+} from './view-state.ts';
 import { parseRoster, rememberAgents } from './agent-options.ts';
 
 // ── State ──────────────────────────────────────────────────────────────
@@ -36,6 +43,11 @@ interface AppState {
   openTasks: Task[];
   /** The open read hit the API's page ceiling. Rendered, never hidden. */
   openTruncated: boolean;
+  /**
+   * Whether the last list load made a paged read. False only for the unfiltered list with
+   * "Show finished" off, which reads the Open section alone and shows no Recent section.
+   */
+  pageRead: boolean;
   /** One page: of the Recent section, or of the flat filtered list. See paging.ts. */
   pageTasks: Task[];
   /** How many records the paged query matched in all. */
@@ -65,6 +77,8 @@ interface AppState {
   roster: string[];
   /** Every agent a load has shown, kept in the saved view (agent-options.ts). */
   seenAgents: string[];
+  /** Read and show finished tasks. Off by default, kept in the saved view (paging.ts listQuery). */
+  showFinished: boolean;
 }
 
 type View = 'list' | 'detail';
@@ -83,6 +97,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   const state: AppState = {
     openTasks: [],
     openTruncated: false,
+    pageRead: false,
     pageTasks: [],
     pageTotal: 0,
     page: saved.page,
@@ -104,6 +119,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     scroll: { ...saved.scroll },
     roster: [],
     seenAgents: saved.seenAgents,
+    showFinished: saved.showFinished,
   };
 
   function viewState(): ViewState {
@@ -116,6 +132,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       scroll: state.scroll,
       deadLettersExpanded: state.deadLettersExpanded,
       seenAgents: state.seenAgents,
+      showFinished: state.showFinished,
     };
   }
 
@@ -162,22 +179,33 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      // Skipped when a refresh already read the list after the change this event reports,
-      // usually this tab's own button a second earlier. See coveredByRefresh.
-      if (coveredByRefresh(lastGoodLoadStartedAt, eventAt)) return;
-      loadTasks();
+      // A read is skipped when a load already made it after the change this event reports,
+      // usually this tab's own button a second earlier. The list and the secondary reads
+      // are judged apart, since a list-only load covers only the list. See watcherScope.
+      load(watcherScope(lastGoodLoadStartedAt, lastGoodSecondaryStartedAt, eventAt));
     }, delayMs);
   }
 
   // ── Data loading ──────────────────────────────────────────────────
 
-  // A refresh applies its results only if no newer one has started since: with the three
-  // reads in parallel, an older refresh can resolve after a newer one, and must not put the
-  // older list back on screen.
+  // A list load applies its results only if no newer one has started since: reads run in
+  // parallel, so an older load can resolve after a newer one, and must not put the older
+  // list back on screen.
   const listLoads = new Latest();
-  // When the latest loadTasks() whose list read SUCCEEDED started, on the monotonic clock.
-  // A failed refresh covers nothing: its error stays on screen until something re-reads.
+  // The same rule for headless runs and dead letters, on its own instance: a list-only
+  // load must not cancel a secondary read still in flight, and a slow secondary read from
+  // an earlier refresh must not overwrite a newer one.
+  const secondaryLoads = new Latest();
+  // And for a run's detail, as detailLoads is for a task's: with the selection check after
+  // the await, a slow read for run A never shows under run B, or after Back or Reset.
+  const runLoads = new Latest();
+  // When the latest loadList() whose reads SUCCEEDED started, on the monotonic clock.
+  // A failed load covers nothing: its error stays on screen until something re-reads.
   let lastGoodLoadStartedAt = -Infinity;
+  // The same for loadSecondary(), when both of its reads succeeded. Kept apart from the
+  // list's mark since 0.16.0: a list-only load (a filter change) says nothing about whether
+  // headless runs or dead letters are current, so it must not let a watcher event skip them.
+  let lastGoodSecondaryStartedAt = -Infinity;
   // The page the rows on screen belong to. A page read that fails keeps those rows, so the
   // page number goes back to theirs rather than labelling them with the page that failed
   // (CodeRabbit CR-03). It starts at the restored page, so a failed first read keeps it.
@@ -188,57 +216,66 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     return tasksQuery(params).slice(1);
   }
 
-  async function loadTasks(): Promise<void> {
+  /**
+   * Every triggered load goes through here, so refreshScope() decides which reads a trigger
+   * makes: a change of view (filter, page, the checkbox, Reset) re-reads the list only;
+   * anything that can mean the queue changed re-reads everything. A watcher event is the one
+   * exception: debouncedRefresh() calls load() with watcherScope()'s answer, which can narrow
+   * refreshScope('watcher') to the reads a recent load didn't already cover.
+   */
+  function refresh(trigger: RefreshTrigger): Promise<void> {
+    return load(refreshScope(trigger));
+  }
+
+  /** The reads for one scope: refreshScope() picks it for a trigger, watcherScope() for an event. */
+  function load(scope: 'none' | 'list' | 'secondary' | 'all'): Promise<void> {
+    switch (scope) {
+      case 'none':
+        return Promise.resolve();
+      case 'list':
+        return loadList();
+      case 'secondary':
+        return loadSecondary();
+      case 'all':
+        return Promise.all([loadList(), loadSecondary()]).then(() => undefined);
+    }
+  }
+
+  /** The task list: Open, and a page of Recent or of the flat list (paging.ts listQuery). */
+  async function loadList(): Promise<void> {
     const isLatest = listLoads.begin();
     const startedAt = performance.now();
-    // Open + Recent, or one flat page under a server-side filter (paging.ts).
-    const flat = isFlatList(state.filters);
     const requestedPage = state.page;
-    const pageRoute = tasksRoute({
-      ...serverFilters(state.filters),
-      ...(flat ? {} : { status: FINISHED_STATUSES }),
-      limit: RECENT_PAGE_SIZE,
-      offset: pageOffset(requestedPage),
-    });
-    // Reads only, in parallel. The backend answers /headless-runs from its own shared
-    // upstream read (see shared-read.ts); the two list reads here are their own queries.
-    const [open, paged, runs, dead] = await Promise.allSettled([
-      flat ? Promise.resolve(null) : api.rpc('GET', tasksRoute({ status: OPEN_STATUSES })) as Promise<TaskPage>,
-      api.rpc('GET', pageRoute) as Promise<TaskPage>,
-      // Loaded UNFILTERED. The agent filter is applied for display in the panel, so it
-      // costs no round trip and — more importantly — runForTask() can still find a task's
-      // run while the section is filtered to a different agent. The route's ?agent=
-      // parameter still exists for direct API use.
-      api.rpc('GET', 'headless-runs') as Promise<{ runs: HeadlessRun[] }>,
-      // Loaded on every refresh, not only when the section is expanded: the collapsed
-      // heading shows the count, and a count that only appears after the operator opens
-      // the section is a count nobody sees. That is the failure mode this whole surface
-      // exists to end.
-      api.rpc('GET', 'dead-letters') as Promise<{ deadLetters: DeadLetter[]; truncated?: boolean }>,
+    const q = listQuery(state.filters, state.showFinished, requestedPage);
+    const [open, paged] = await Promise.allSettled([
+      q.readOpen ? api.rpc('GET', tasksRoute({ status: OPEN_STATUSES })) as Promise<TaskPage> : Promise.resolve(null),
+      q.page ? api.rpc('GET', tasksRoute(q.page)) as Promise<TaskPage> : Promise.resolve(null),
     ]);
     if (!isLatest()) return;
 
     if (open.status === 'fulfilled' && paged.status === 'fulfilled') {
       state.openTasks = open.value?.tasks ?? [];
       state.openTruncated = open.value?.truncated === true;
-      state.pageTasks = paged.value.tasks ?? [];
-      state.pageTotal = paged.value.count ?? state.pageTasks.length;
-      state.offsetUnsupported = paged.value.offsetUnsupported === true;
+      state.pageRead = q.page !== null;
+      state.pageTasks = paged.value?.tasks ?? [];
+      state.pageTotal = paged.value?.count ?? state.pageTasks.length;
+      state.offsetUnsupported = paged.value?.offsetUnsupported === true;
       state.seenAgents = rememberAgents(
         state.seenAgents,
         [...state.openTasks, ...state.pageTasks].map(t => t.target_agent),
       );
       state.error = null;
       lastGoodLoadStartedAt = Math.max(lastGoodLoadStartedAt, startedAt);
-      if (state.offsetUnsupported) {
-        // The rows are page 1, whatever was asked for. Say so rather than label them page N.
+      if (state.offsetUnsupported || !state.pageRead) {
+        // Old server: the rows are page 1, whatever was asked for. Say so rather than label
+        // them page N. No page read: there is no page to be on.
         state.page = 0;
       } else {
         // A list that shrank under the page (or a stale saved page) moves to its last page.
         const fitted = clampPage(requestedPage, state.pageTotal);
         if (fitted !== requestedPage) {
           state.page = fitted;
-          loadTasks();
+          loadList();
           return;
         }
       }
@@ -248,10 +285,34 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       state.error = (failed?.reason as Error).message;
       state.page = shownPage;
     }
-    // Runs refresh on the same cadence as the task list rather than on their own timer.
-    // There is nothing to stream: `claude -p` writes its final message on exit, so a run
+    state.loading = false;
+    render(api.context);
+  }
+
+  /** Headless runs and dead letters. Neither depends on the list's filters, page or checkbox. */
+  async function loadSecondary(): Promise<void> {
+    const isLatest = secondaryLoads.begin();
+    const startedAt = performance.now();
+    const [runs, dead] = await Promise.allSettled([
+      // Loaded UNFILTERED. The agent filter is applied for display in the panel, so it
+      // costs no round trip and — more importantly — runForTask() can still find a task's
+      // run while the section is filtered to a different agent. The route's ?agent=
+      // parameter still exists for direct API use.
+      api.rpc('GET', 'headless-runs') as Promise<{ runs: HeadlessRun[] }>,
+      // Loaded on every full refresh, not only when the section is expanded: the collapsed
+      // heading shows the count, and a count that only appears after the operator opens
+      // the section is a count nobody sees. That is the failure mode this whole surface
+      // exists to end.
+      api.rpc('GET', 'dead-letters') as Promise<{ deadLetters: DeadLetter[]; truncated?: boolean }>,
+    ]);
+    if (!isLatest()) return;
+    if (runs.status === 'fulfilled' && dead.status === 'fulfilled') {
+      lastGoodSecondaryStartedAt = Math.max(lastGoodSecondaryStartedAt, startedAt);
+    }
+    // Runs refresh with the queue (the first load, the button, an action, a watcher event)
+    // rather than on their own timer, and not on a list-only view change. There is nothing to stream: `claude -p` writes its final message on exit, so a run
     // only ever changes once, and this surface is opened deliberately.
-    // A failure in either secondary read must not blank the task list.
+    // A failure in either read must not blank the task list.
     state.headlessRuns = runs.status === 'fulfilled' ? runs.value.runs ?? [] : [];
     if (dead.status === 'fulfilled') {
       state.deadLetters = dead.value.deadLetters ?? [];
@@ -260,8 +321,43 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       state.deadLetters = [];
       state.deadLettersTruncated = false;
     }
-    state.loading = false;
+    // Before the first list load, the tab shows Loading... and this render keeps it so.
     render(api.context);
+  }
+
+  /** Reset: back to the start view, keeping seenAgents and the dead-letters preference. */
+  function handleReset(): void {
+    const r = resetViewState(viewState());
+    state.selectedTaskId = r.selectedTaskId;
+    state.selectedTask = null;
+    state.contextPreviews = new Map();
+    state.selectedRunId = r.selectedRunId;
+    state.selectedRun = null;
+    state.filters = r.filters;
+    state.runAgentFilter = r.runAgentFilter;
+    state.page = r.page;
+    state.showFinished = r.showFinished;
+    state.scroll = { ...r.scroll };
+    // The list, at its top. render() keeps the offset root shows for the same view, so
+    // move root first; captureScroll() then records 0.
+    root.scrollTop = 0;
+    refresh('reset');
+    render(api.context);
+  }
+
+  /**
+   * Whether Reset would change anything the operator can see. The detail view's scroll is
+   * left out: it isn't on screen in the list, and a button enabled for it would be enabled
+   * for no visible reason.
+   */
+  function resetDisabled(): boolean {
+    return isResetState({ ...viewState(), scroll: { list: state.scroll.list, detail: 0 } });
+  }
+
+  /** The list's Reset button, brought up to date after a scroll (which doesn't render). */
+  function syncResetButton(): void {
+    const btn = root.querySelector<HTMLButtonElement>('#tq-reset');
+    if (btn) btn.disabled = resetDisabled();
   }
 
   /**
@@ -285,14 +381,23 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
   /** `restoring`: a run from the saved view. One that is gone closes quietly. */
   async function loadRunDetail(id: string, restoring = false): Promise<void> {
+    const isLatest = runLoads.begin();
+    let run: HeadlessRunDetail;
     try {
-      state.selectedRun = await api.rpc('GET', `headless-runs/${id}`) as HeadlessRunDetail;
-      if (!restoring) state.error = null;
+      run = await api.rpc('GET', `headless-runs/${id}`) as HeadlessRunDetail;
     } catch (err) {
+      // A late failure for a run nobody has selected any more puts no error on screen.
+      if (!isLatest() || state.selectedRunId !== id) return;
       state.selectedRunId = null;
       state.selectedRun = null;
       if (!restoring) state.error = (err as Error).message;
+      render(api.context);
+      return;
     }
+    // Opened another run, or went Back or Reset, while this read was in flight.
+    if (!isLatest() || state.selectedRunId !== id) return;
+    state.selectedRun = run;
+    if (!restoring) state.error = null;
     render(api.context);
   }
 
@@ -436,7 +541,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     state.error = null;
     if (toast) showToast(toast);
     await Promise.all([
-      loadTasks(),
+      refresh('mutation'),
       state.selectedTaskId === taskId ? loadTaskDetail(taskId) : undefined,
     ]);
   }
@@ -583,6 +688,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       scrollSaveTimer = null;
       captureScroll();
       saveView();
+      syncResetButton();
     }, 250);
   });
 
@@ -669,6 +775,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
         colors: c,
         open: flat ? null : state.openTasks,
         openTruncated: state.openTruncated,
+        pageRead: state.pageRead,
         page: state.pageTasks,
         pageTotal: state.pageTotal,
         pageIndex: state.page,
@@ -676,7 +783,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
         offsetUnsupported: state.offsetUnsupported,
         onPage: (page) => {
           state.page = clampPage(page, state.pageTotal);
-          loadTasks();
+          refresh('page');
         },
         filters: state.filters,
         roster: state.roster,
@@ -687,10 +794,20 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
           // The mode filter narrows rows already read; the others change the query.
           if (requery) {
             state.page = 0;
-            loadTasks();
+            refresh('filter');
           }
           render(ctx);
         },
+        showFinished: state.showFinished,
+        showFinishedOverridden: showFinishedOverridden(state.filters),
+        onToggleFinished: (on) => {
+          state.showFinished = on;
+          state.page = 0;
+          refresh('show-finished');
+          render(ctx);
+        },
+        resetDisabled: resetDisabled(),
+        onReset: handleReset,
         onSelect: (taskId) => {
           state.selectedTaskId = taskId;
           // A different task opens at its top.
@@ -755,11 +872,9 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
     header.innerHTML = `
       <span style="font-size:14px;font-weight:600;color:${c.accent}">Task Queue</span>
-      <span style="color:${c.muted};font-size:11px">${
-        isFlatList(state.filters)
-          ? `${state.pageTotal} matching`
-          : `${state.openTasks.length} open, ${state.pageTotal} finished`
-      }</span>
+      <span style="color:${c.muted};font-size:11px">${escHtml(listCountLabel(
+        state.filters, state.showFinished, state.openTasks.length, state.pageTotal, state.pageRead,
+      ))}</span>
       ${state.openTruncated
         ? `<span style="color:${c.error};font-size:11px" title="The task-queue API returns at most one page. Open records past it are not shown.">open list truncated</span>`
         : ''}
@@ -785,7 +900,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     refreshBtn.addEventListener('click', () => {
       state.loading = true;
       render(api.context);
-      loadTasks();
+      refresh('refresh-button');
     });
     header.appendChild(refreshBtn);
 
@@ -815,7 +930,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
   // ── Initial load ──────────────────────────────────────────────────
 
-  loadTasks();
+  refresh('mount');
   loadRoster();
   // Re-open what was open when CloudCLI last unmounted the tab, through the normal read
   // path. Whatever no longer exists closes quietly (see loadTaskDetail).
@@ -836,6 +951,8 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     saveView();
     disposed = true;
     listLoads.retire();
+    secondaryLoads.retire();
+    runLoads.retire();
     detailLoads.retire();
     copyFallback?.remove();
     copyFallback = null;

@@ -80,6 +80,7 @@ export function injectGlobalStyles(): void {
     @keyframes tq-pulse  { 0%,100% { opacity:.4 } 50% { opacity:.8 } }
     .tq-up   { animation: tq-fadeup 0.4s ease both }
     .tq-live { animation: tq-pulse 2s ease infinite }
+    #tq-reset:disabled { opacity:.4; cursor:default }
   `;
   document.head.appendChild(s);
 }

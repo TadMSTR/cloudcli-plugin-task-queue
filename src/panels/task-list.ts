@@ -46,6 +46,11 @@ interface TaskListOptions extends TaskRowHandlers {
   open: Task[] | null;
   /** The open read hit the API's page ceiling. Shown, never hidden. */
   openTruncated: boolean;
+  /**
+   * Whether a page was read. False only for the unfiltered list with "Show finished" off:
+   * then there is no Recent section, no heading and no pager.
+   */
+  pageRead: boolean;
   /** One page: of the Recent section, or of the flat filtered list. In the API's order. */
   page: Task[];
   /** Records matching the paged query in all, across every page. */
@@ -62,6 +67,14 @@ interface TaskListOptions extends TaskRowHandlers {
   roster: string[];
   /** Every agent an earlier load showed, from the view state. */
   seenAgents: string[];
+  /** The "Show finished" checkbox. */
+  showFinished: boolean;
+  /** A status filter is set, so it decides what is read: the checkbox is shown disabled. */
+  showFinishedOverridden: boolean;
+  onToggleFinished: (on: boolean) => void;
+  /** The view is already at its reset state, so Reset has nothing to do. */
+  resetDisabled: boolean;
+  onReset: () => void;
 }
 
 const PRIORITY_ORDER: Record<string, number> = {
@@ -102,7 +115,7 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
 
   // Collect unique values for filters. Agents don't come from the loaded rows alone: the
   // agent filter is applied by the API, so with one set the rows are that agent's only, and
-  // the dropdown would shrink to it (#1889 (id 1972)). See agent-options.ts.
+  // the dropdown would shrink to it (vikunja#1889). See agent-options.ts.
   const agents = agentOptions({
     roster: opts.roster,
     seen: opts.seenAgents,
@@ -136,6 +149,9 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
     display: 'flex', gap: '12px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center',
   });
 
+  const showFinishedTitle = opts.showFinishedOverridden
+    ? 'A status filter is set, so it decides which tasks are read. Clear it to use this.'
+    : 'Also read and show completed, failed and cancelled tasks';
   const selectStyle = `background:${c.surface};color:${c.text};border:1px solid ${c.border};border-radius:4px;padding:4px 8px;font-family:${MONO};font-size:12px;`;
 
   filterBar.innerHTML = `
@@ -163,6 +179,11 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
         ${modes.map(m => `<option value="${escHtml(m)}" ${filters.mode === m ? 'selected' : ''}>${escHtml(m)}</option>`).join('')}
       </select>
     </label>
+    <label style="color:${c.muted};font-size:12px;display:inline-flex;align-items:center;gap:4px;${opts.showFinishedOverridden ? 'opacity:0.5;' : ''}" title="${escHtml(showFinishedTitle)}">
+      <input type="checkbox" id="tq-show-finished" ${opts.showFinished ? 'checked' : ''} ${opts.showFinishedOverridden ? 'disabled' : ''}>
+      Show finished
+    </label>
+    <button type="button" id="tq-reset" style="${selectStyle}cursor:pointer;" title="${escHtml('Clear the filters, the page, the selection and the scroll position')}" ${opts.resetDisabled ? 'disabled' : ''}>Reset</button>
   `;
   container.appendChild(filterBar);
 
@@ -178,6 +199,10 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
       onFilterChange({ ...filters, [key]: el.value });
     });
   }
+  const finishedBox = filterBar.querySelector('#tq-show-finished') as HTMLInputElement | null;
+  finishedBox?.addEventListener('change', () => opts.onToggleFinished(finishedBox.checked));
+  const resetBtn = filterBar.querySelector('#tq-reset') as HTMLButtonElement | null;
+  resetBtn?.addEventListener('click', () => { if (!resetBtn.disabled) opts.onReset(); });
 
   if (open !== null) {
     // Open: grouped by agent and sorted by priority and status, as the whole list was.
@@ -201,12 +226,18 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
     }
   }
 
+  // No page read: the unfiltered list with "Show finished" off. Open is the whole list.
+  if (!opts.pageRead) return;
+
   // Recent (or the filtered list): one page, in the API's order, newest first.
   const title = open !== null ? 'Recent' : 'Matching';
   container.appendChild(sectionHeading(`${title} (${opts.pageTotal})`, c));
   container.appendChild(pager(opts, c));
   if (page.length === 0) {
-    container.appendChild(emptyNote(opts.pageTotal === 0 ? 'No tasks match filters.' : 'No tasks on this page match the mode filter.', c));
+    const none = opts.showFinished || opts.showFinishedOverridden
+      ? 'No tasks match filters.'
+      : 'No open tasks match filters. Tick "Show finished" to include finished ones.';
+    container.appendChild(emptyNote(opts.pageTotal === 0 ? none : 'No tasks on this page match the mode filter.', c));
   }
   const rows = document.createElement('div');
   rows.className = 'tq-up';

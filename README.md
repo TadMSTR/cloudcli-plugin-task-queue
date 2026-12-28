@@ -38,7 +38,8 @@ If the API truncated a read (it returns at most 1000 records per call), the head
 
 ## Features
 
-- Task list in two sections: **Open** (every non-terminal task, grouped by target agent) and **Recent** (finished tasks, newest first, in pages of 50 with Newer / Older). An agent, status or task-type filter makes it one flat list under that filter, paged the same way; the mode filter narrows the rows already shown. See [Paging](#paging)
+- Task list in two sections: **Open** (every non-terminal task, grouped by target agent) and **Recent** (finished tasks, newest first, in pages of 50 with Newer / Older). Recent is shown only with **Show finished** ticked; it is off by default. An agent, status or task-type filter makes it one flat list under that filter, paged the same way; the mode filter narrows the rows already shown. See [Paging](#paging)
+- **Reset**, at the end of the filter bar, returns the tab to its start view: no filters, page 1, nothing selected, scrolled to the top, Show finished off. It is disabled when there is nothing to reset. See [Remembered view](#remembered-view)
 - The tab **remembers its view** across switches to a chat: the open task or run, the filters, the page, the scroll position and the dead-letters section. See [Remembered view](#remembered-view)
 - Detail view: full task data, history timeline, amendments, and context-ref file previews (confined to the queue and comms directories)
 - **Start (headless)** launches the task's agent in the background with the dispatcher's argv, after a confirm naming the agent. **Copy start prompt** copies the same prompt to paste into a chat you are watching. See [Session launch behaviour](#session-launch-behaviour)
@@ -329,6 +330,25 @@ The list reads two queries rather than one page of up to 1,000 records:
 An agent, status or type filter replaces both with one paged query under that filter. The
 mode filter has no API equivalent, so it narrows the rows already read, page by page.
 
+**Show finished** (a checkbox at the end of the filter bar, off by default, kept in the
+remembered view) decides whether finished tasks are read at all:
+
+| List | Show finished off | Show finished on |
+|---|---|---|
+| Unfiltered | Open only; no Recent section, no Recent read | Open + paged Recent |
+| Agent or type filter | the flat page, `status=<every non-terminal status>` | the flat page, no status parameter |
+| Status filter set | the flat page under that status | the same |
+
+An explicit status filter always wins: with `completed` selected you see completed tasks, and
+the checkbox is shown disabled while a status filter is set.
+
+A filter change, a page change, the checkbox and Reset re-read **the task list only**.
+Headless runs and dead letters don't depend on the list's view, so they are re-read on the
+first load, by ↻, after an action, and when the queue watcher reports a change. The watcher
+skips a read only when a load of that same read already ran after the change: a list-only
+read covers the list, never headless runs or dead letters (`watcherScope()` in
+`src/refresh-rules.ts`). ↻ always reads everything.
+
 `offset` needs task-queue-mcp 0.22.0. An older server refuses it as an unknown parameter;
 the plugin then reads again without it and shows page 1 with the notice *Page 1 only: this
 task-queue-mcp predates paging*. Headless runs still read one unfiltered page to match logs
@@ -339,8 +359,12 @@ to tasks, and dead letters are read as before.
 CloudCLI unmounts a plugin tab whenever you switch to a chat, which used to reset this one.
 The tab now keeps its view in `sessionStorage` under `cloudcli-plugin-task-queue:view:v1`:
 the selected task and run, the filters, the page, the scroll position of the list and of the
-detail view, and whether the dead-letters section is open. It lasts as long as the browser
-tab.
+detail view, whether the dead-letters section is open, and **Show finished**. It lasts as long
+as the browser tab.
+
+**Reset** puts every one of those back to its default except two: whether the dead-letters
+section is open (a preference, not a filter), and the list of agents earlier loads have seen,
+which keeps the Agent dropdown full.
 
 Only ids and settings are stored. A restored task or run is read again through the API, and
 one that no longer exists returns to the list without an error. Each stored field is

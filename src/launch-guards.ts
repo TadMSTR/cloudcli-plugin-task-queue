@@ -274,7 +274,7 @@ export function launchRefusal(task: { queue_location?: unknown; status?: unknown
  * dispatcher record's `pid` is the run wrapper's, and the session outlives a wrapper killed by
  * SIGKILL or OOM, so `pid` alone let a Start through while the dispatcher still counted the
  * run. TWIN of task_dispatcher.cli.run_alive (task-dispatcher origin/main 3231e51); no gate
- * pins the two yet, #1888 (id 1971) lists it with the other twins.
+ * pins the two yet, vikunja#1888 lists it with the other twins.
  *
  * `alive` is injected so this stays a pure function. A dead process, no pid or an ended run
  * do not refuse: the reaper may not have closed the record yet, and a record that only says
