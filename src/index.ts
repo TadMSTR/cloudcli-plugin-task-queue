@@ -1,17 +1,18 @@
 import type { PluginAPI, PluginContext, Task, ThemeColors, HeadlessRun, HeadlessRunDetail, DeadLetter } from './types.ts';
-import { themeColors, injectGlobalStyles, MONO } from './panels/styles.ts';
+import { themeColors, injectGlobalStyles, MONO, escHtml } from './panels/styles.ts';
 import { renderTaskList, type TaskFilters } from './panels/task-list.ts';
 import { renderTaskDetail } from './panels/task-detail.ts';
 import { renderHeadlessRuns } from './panels/headless-runs.ts';
 import { renderDeadLetters } from './panels/dead-letters.ts';
 import { createWsClient, WsClient } from './panels/ws-client.ts';
-import { Latest, coveredByRefresh, refreshScope, type RefreshTrigger } from './refresh-rules.ts';
+import { Latest, refreshScope, watcherScope, type RefreshTrigger } from './refresh-rules.ts';
 import { startPrompt } from './start-prompt.ts';
 import { tasksQuery } from './control-api.ts';
 import {
   OPEN_STATUSES,
   clampPage,
   isFlatList,
+  listCountLabel,
   listQuery,
   pageCount,
   serverFilters,
@@ -178,10 +179,10 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      // Skipped when a refresh already read the list after the change this event reports,
-      // usually this tab's own button a second earlier. See coveredByRefresh.
-      if (coveredByRefresh(lastGoodLoadStartedAt, eventAt)) return;
-      refresh('watcher');
+      // A read is skipped when a load already made it after the change this event reports,
+      // usually this tab's own button a second earlier. The list and the secondary reads
+      // are judged apart, since a list-only load covers only the list. See watcherScope.
+      load(watcherScope(lastGoodLoadStartedAt, lastGoodSecondaryStartedAt, eventAt));
     }, delayMs);
   }
 
@@ -195,15 +196,16 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   // load must not cancel a secondary read still in flight, and a slow secondary read from
   // an earlier refresh must not overwrite a newer one.
   const secondaryLoads = new Latest();
+  // And for a run's detail, as detailLoads is for a task's: with the selection check after
+  // the await, a slow read for run A never shows under run B, or after Back or Reset.
+  const runLoads = new Latest();
   // When the latest loadList() whose reads SUCCEEDED started, on the monotonic clock.
   // A failed load covers nothing: its error stays on screen until something re-reads.
-  //
-  // Set by the list alone, since 0.16.0: it says when the list was last read, which is what
-  // coveredByRefresh needs. A watcher event that a list-only load (a filter change) covered
-  // is skipped, so headless runs and dead letters can lag by up to one watcher event until
-  // the next full refresh. Accepted (#1897 (id 1980)): they don't change with the list's view,
-  // and the button refreshes everything.
   let lastGoodLoadStartedAt = -Infinity;
+  // The same for loadSecondary(), when both of its reads succeeded. Kept apart from the
+  // list's mark since 0.16.0: a list-only load (a filter change) says nothing about whether
+  // headless runs or dead letters are current, so it must not let a watcher event skip them.
+  let lastGoodSecondaryStartedAt = -Infinity;
   // The page the rows on screen belong to. A page read that fails keeps those rows, so the
   // page number goes back to theirs rather than labelling them with the page that failed
   // (CodeRabbit CR-03). It starts at the restored page, so a failed first read keeps it.
@@ -220,8 +222,21 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
    * can mean the queue changed re-reads everything.
    */
   function refresh(trigger: RefreshTrigger): Promise<void> {
-    if (refreshScope(trigger) === 'list') return loadList();
-    return Promise.all([loadList(), loadSecondary()]).then(() => undefined);
+    return load(refreshScope(trigger));
+  }
+
+  /** The reads for one scope: refreshScope() picks it for a trigger, watcherScope() for an event. */
+  function load(scope: 'none' | 'list' | 'secondary' | 'all'): Promise<void> {
+    switch (scope) {
+      case 'none':
+        return Promise.resolve();
+      case 'list':
+        return loadList();
+      case 'secondary':
+        return loadSecondary();
+      case 'all':
+        return Promise.all([loadList(), loadSecondary()]).then(() => undefined);
+    }
   }
 
   /** The task list: Open, and a page of Recent or of the flat list (paging.ts listQuery). */
@@ -275,6 +290,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   /** Headless runs and dead letters. Neither depends on the list's filters, page or checkbox. */
   async function loadSecondary(): Promise<void> {
     const isLatest = secondaryLoads.begin();
+    const startedAt = performance.now();
     const [runs, dead] = await Promise.allSettled([
       // Loaded UNFILTERED. The agent filter is applied for display in the panel, so it
       // costs no round trip and — more importantly — runForTask() can still find a task's
@@ -288,8 +304,11 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
       api.rpc('GET', 'dead-letters') as Promise<{ deadLetters: DeadLetter[]; truncated?: boolean }>,
     ]);
     if (!isLatest()) return;
-    // Runs refresh on the same cadence as the task list rather than on their own timer.
-    // There is nothing to stream: `claude -p` writes its final message on exit, so a run
+    if (runs.status === 'fulfilled' && dead.status === 'fulfilled') {
+      lastGoodSecondaryStartedAt = Math.max(lastGoodSecondaryStartedAt, startedAt);
+    }
+    // Runs refresh with the queue (the first load, the button, an action, a watcher event)
+    // rather than on their own timer, and not on a list-only view change. There is nothing to stream: `claude -p` writes its final message on exit, so a run
     // only ever changes once, and this surface is opened deliberately.
     // A failure in either read must not blank the task list.
     state.headlessRuns = runs.status === 'fulfilled' ? runs.value.runs ?? [] : [];
@@ -360,14 +379,23 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
   /** `restoring`: a run from the saved view. One that is gone closes quietly. */
   async function loadRunDetail(id: string, restoring = false): Promise<void> {
+    const isLatest = runLoads.begin();
+    let run: HeadlessRunDetail;
     try {
-      state.selectedRun = await api.rpc('GET', `headless-runs/${id}`) as HeadlessRunDetail;
-      if (!restoring) state.error = null;
+      run = await api.rpc('GET', `headless-runs/${id}`) as HeadlessRunDetail;
     } catch (err) {
+      // A late failure for a run nobody has selected any more puts no error on screen.
+      if (!isLatest() || state.selectedRunId !== id) return;
       state.selectedRunId = null;
       state.selectedRun = null;
       if (!restoring) state.error = (err as Error).message;
+      render(api.context);
+      return;
     }
+    // Opened another run, or went Back or Reset, while this read was in flight.
+    if (!isLatest() || state.selectedRunId !== id) return;
+    state.selectedRun = run;
+    if (!restoring) state.error = null;
     render(api.context);
   }
 
@@ -842,13 +870,9 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
 
     header.innerHTML = `
       <span style="font-size:14px;font-weight:600;color:${c.accent}">Task Queue</span>
-      <span style="color:${c.muted};font-size:11px">${
-        isFlatList(state.filters)
-          ? `${state.pageTotal} matching`
-          : state.pageRead
-            ? `${state.openTasks.length} open, ${state.pageTotal} finished`
-            : `${state.openTasks.length} open`
-      }</span>
+      <span style="color:${c.muted};font-size:11px">${escHtml(listCountLabel(
+        state.filters, state.showFinished, state.openTasks.length, state.pageTotal, state.pageRead,
+      ))}</span>
       ${state.openTruncated
         ? `<span style="color:${c.error};font-size:11px" title="The task-queue API returns at most one page. Open records past it are not shown.">open list truncated</span>`
         : ''}
@@ -926,6 +950,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     disposed = true;
     listLoads.retire();
     secondaryLoads.retire();
+    runLoads.retire();
     detailLoads.retire();
     copyFallback?.remove();
     copyFallback = null;

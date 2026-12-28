@@ -57,7 +57,7 @@ export function coveredByRefresh(
 
 /**
  * What prompted a refresh. index.ts routes every load through refreshScope(), so the table
- * below is the only place that decides which reads a trigger makes (0.16.0, #1897 (id 1980)).
+ * below is the only place that decides which reads a trigger makes (0.16.0, vikunja#1897).
  */
 export type RefreshTrigger =
   | 'mount'
@@ -91,4 +91,28 @@ export function refreshScope(trigger: RefreshTrigger): 'list' | 'all' {
     case 'mutation':
       return 'all';
   }
+}
+
+/**
+ * Which reads a watcher `tasks` event still needs, given when the latest successful list
+ * load and the latest successful secondary load (headless runs and dead letters) started.
+ *
+ * Each read has its own mark because a list-only load (a filter change) reads the list
+ * after a write without reading the secondary data. One shared mark let such a load cover
+ * the whole event, so a dead letter that landed while the operator changed a filter stayed
+ * off screen until the next uncovered event, which on a quiet queue may never come. Now a
+ * covered list skips only the list read.
+ */
+export function watcherScope(
+  listMark: number,
+  secondaryMark: number,
+  eventAt: number,
+  watchDebounceMs: number = WATCH_DEBOUNCE_MS,
+): 'none' | 'list' | 'secondary' | 'all' {
+  const list = coveredByRefresh(listMark, eventAt, watchDebounceMs);
+  const secondary = coveredByRefresh(secondaryMark, eventAt, watchDebounceMs);
+  if (list && secondary) return 'none';
+  if (list) return 'secondary';
+  if (secondary) return 'list';
+  return refreshScope('watcher');
 }

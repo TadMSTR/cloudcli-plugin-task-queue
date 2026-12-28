@@ -53,7 +53,7 @@ export interface ViewState {
   seenAgents: string[];
   /**
    * Whether the list reads and shows finished (terminal) tasks. Off by default: most of the
-   * queue is completed records nobody needs to see routinely (#1897 (id 1980)). Added in
+   * queue is completed records nobody needs to see routinely (vikunja#1897). Added in
    * 0.16.0 without a VERSION bump, like seenAgents: a 0.15.x view parses with this off.
    */
   showFinished: boolean;
@@ -76,7 +76,7 @@ export function defaultViewState(): ViewState {
 /**
  * The view the Reset button returns to: the default view, except for what is knowledge or
  * preference rather than view. `seenAgents` keeps the Agent dropdown full (clearing it
- * would bring back #1889 (id 1972) for the rest of the tab's session), and
+ * would bring back vikunja#1889 for the rest of the tab's session), and
  * `deadLettersExpanded` is a section preference, not a filter.
  */
 export function resetViewState(current: ViewState): ViewState {

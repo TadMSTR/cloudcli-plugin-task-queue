@@ -344,9 +344,10 @@ the checkbox is shown disabled while a status filter is set.
 
 A filter change, a page change, the checkbox and Reset re-read **the task list only**.
 Headless runs and dead letters don't depend on the list's view, so they are re-read on the
-first load, by ↻, after an action, and when the queue watcher reports a change. A watcher
-event that a list-only read already covered is skipped, so those two sections can lag one
-event behind until the next full refresh; ↻ always reads everything.
+first load, by ↻, after an action, and when the queue watcher reports a change. The watcher
+skips a read only when a load of that same read already ran after the change: a list-only
+read covers the list, never headless runs or dead letters (`watcherScope()` in
+`src/refresh-rules.ts`). ↻ always reads everything.
 
 `offset` needs task-queue-mcp 0.22.0. An older server refuses it as an unknown parameter;
 the plugin then reads again without it and shows page 1 with the notice *Page 1 only: this

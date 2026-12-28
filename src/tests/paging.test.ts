@@ -7,6 +7,7 @@ import {
   FINISHED_STATUSES,
   clampPage,
   isFlatList,
+  listCountLabel,
   listQuery,
   offsetUnsupported,
   pageCount,
@@ -214,4 +215,21 @@ test('queryInt: absent, in range, and refused (never clamped)', () => {
     assert.equal(queryInt(raw, 0, 10), null, raw);
   }
   assert.equal(queryInt('0', 1, 1000), null);
+});
+
+// Security audit, round 1 of task-queue-plugin-view-controls-2026-12: with the box off, the
+// header must say that finished tasks are left out.
+test('listCountLabel says when finished tasks are hidden', () => {
+  const agent = { ...NONE, agent: 'developer' };
+  const status = { ...NONE, status: 'failed' };
+  assert.equal(listCountLabel(NONE, false, 7, 0, false), '7 open · finished hidden');
+  assert.equal(listCountLabel(NONE, true, 7, 120, true), '7 open, 120 finished');
+  // Box on but no page read (a failed first read): nothing is hidden, so no marker.
+  assert.equal(listCountLabel(NONE, true, 7, 0, false), '7 open');
+  assert.equal(listCountLabel(agent, false, 0, 3, true), '3 open matching · finished hidden');
+  assert.equal(listCountLabel(agent, true, 0, 30, true), '30 matching');
+  // An explicit status filter overrides the box: what it names is what is read.
+  assert.equal(listCountLabel(status, false, 0, 4, true), '4 matching');
+  // The mode filter is client side, so it leaves the unfiltered shape.
+  assert.equal(listCountLabel({ ...NONE, mode: 'auto' }, false, 2, 0, false), '2 open · finished hidden');
 });

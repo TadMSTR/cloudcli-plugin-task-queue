@@ -19,7 +19,7 @@
 // workflow_mode parameter), so it narrows the rows already read rather than changing the
 // query.
 //
-// SHOW FINISHED (0.16.0, #1897 (id 1980))
+// SHOW FINISHED (0.16.0, vikunja#1897)
 //
 // Most of the queue is finished records. With "Show finished" off (the default), the list
 // reads none: unfiltered, only the Open section is read and Recent isn't shown; under an
@@ -108,6 +108,29 @@ export function listQuery(
   // An explicit status filter is a request for exactly those records.
   const status = server.status ?? (showFinished ? undefined : OPEN_STATUSES);
   return { readOpen: false, page: { ...server, ...(status ? { status } : {}), ...paging } };
+}
+
+/**
+ * The header's count, which says when finished tasks are hidden: with the checkbox off, a
+ * failed task that wasn't dead-lettered appears nowhere in the tab, and a bare "N open" or
+ * "N matching" didn't say that anything was left out.
+ *
+ *   unfiltered, Recent read      N open, M finished
+ *   unfiltered, finished off     N open · finished hidden
+ *   flat, finished off           M open matching · finished hidden
+ *   flat, finished on, or a status filter set   M matching
+ */
+export function listCountLabel(
+  f: TaskFilters,
+  showFinished: boolean,
+  openCount: number,
+  pageTotal: number,
+  pageRead: boolean,
+): string {
+  const hidden = !showFinished && !showFinishedOverridden(f);
+  if (isFlatList(f)) return hidden ? `${pageTotal} open matching · finished hidden` : `${pageTotal} matching`;
+  if (pageRead) return `${openCount} open, ${pageTotal} finished`;
+  return hidden ? `${openCount} open · finished hidden` : `${openCount} open`;
 }
 
 /** True when the checkbox has no effect: an explicit status filter decides what is read. */

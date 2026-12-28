@@ -115,7 +115,7 @@ export function renderTaskList(container: HTMLElement, opts: TaskListOptions): v
 
   // Collect unique values for filters. Agents don't come from the loaded rows alone: the
   // agent filter is applied by the API, so with one set the rows are that agent's only, and
-  // the dropdown would shrink to it (#1889 (id 1972)). See agent-options.ts.
+  // the dropdown would shrink to it (vikunja#1889). See agent-options.ts.
   const agents = agentOptions({
     roster: opts.roster,
     seen: opts.seenAgents,
