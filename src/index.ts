@@ -217,9 +217,11 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
   }
 
   /**
-   * Every load goes through here, so refreshScope() decides which reads a trigger makes: a
-   * change of view (filter, page, the checkbox, Reset) re-reads the list only; anything that
-   * can mean the queue changed re-reads everything.
+   * Every triggered load goes through here, so refreshScope() decides which reads a trigger
+   * makes: a change of view (filter, page, the checkbox, Reset) re-reads the list only;
+   * anything that can mean the queue changed re-reads everything. A watcher event is the one
+   * exception: debouncedRefresh() calls load() with watcherScope()'s answer, which can narrow
+   * refreshScope('watcher') to the reads a recent load didn't already cover.
    */
   function refresh(trigger: RefreshTrigger): Promise<void> {
     return load(refreshScope(trigger));

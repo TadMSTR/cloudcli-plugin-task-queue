@@ -58,7 +58,7 @@ leaves the backend: only which existing reads run, and when, changes.
 - `listQuery`: each row of the checkbox table, the status-filter override, the mode filter
   never reaching the query, and no terminal status read with the box off.
 - `refreshScope`'s table, and source pins on `index.ts`: the list load makes no
-  `headless-runs` or `dead-letters` request, every load goes through `refresh()` with the
+  `headless-runs` or `dead-letters` request, every triggered load goes through `refresh()` with the
   expected trigger, and the secondary reads have their own `Latest`.
 
 ## [0.15.1] - 2026-12-27

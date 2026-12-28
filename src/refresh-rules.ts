@@ -1,6 +1,7 @@
-// The two ordering rules the Task Queue tab's refreshes depend on, as pure code so they
-// have tests. index.ts calls listTasks, headless runs and dead letters in parallel, and
-// parallel reads can resolve in any order; sequential ones could not.
+// The rules the Task Queue tab's refreshes depend on, as pure code so they have tests:
+// ordering (Latest), skipping a covered read (coveredByRefresh, watcherScope) and which reads
+// a trigger makes (refreshScope). index.ts reads the list, headless runs and dead letters in
+// parallel, and parallel reads can resolve in any order; sequential ones could not.
 
 /**
  * How long the backend's queue watcher waits after the last `.yml` change before it
@@ -56,8 +57,9 @@ export function coveredByRefresh(
 }
 
 /**
- * What prompted a refresh. index.ts routes every load through refreshScope(), so the table
- * below is the only place that decides which reads a trigger makes (0.16.0, vikunja#1897).
+ * What prompted a refresh. index.ts routes every triggered load through refreshScope(), so
+ * the table below decides which reads a trigger makes (0.16.0, vikunja#1897). For a watcher
+ * event, watcherScope() narrows the 'watcher' row to the reads no recent load covered.
  */
 export type RefreshTrigger =
   | 'mount'
